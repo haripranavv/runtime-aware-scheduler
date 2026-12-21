@@ -1,0 +1,87 @@
+﻿syntax = "proto3";
+
+package runtime.worker.v1;
+
+service WorkerService {
+  rpc GetTelemetry (WorkerStatusRequest) returns (TelemetrySnapshot);
+  rpc RegisterWorker (RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  rpc ReportTelemetry (TelemetryRequest) returns (TelemetryResponse);
+  rpc ExecuteTask (TaskRequest) returns (TaskResponse);
+  rpc GetWorkerStatus (WorkerStatusRequest) returns (WorkerStatusResponse);
+}
+
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  string worker_type = 2;
+  uint32 cpu_cores = 3;
+  uint64 memory_mb = 4;
+  bool has_gpu = 5;
+  double max_power_watts = 6;
+  double memory_bandwidth_gbps = 7;
+  uint32 gpu_compute_units = 8;
+}
+
+message RegisterWorkerResponse {
+  bool accepted = 1;
+  string message = 2;
+}
+
+message TelemetryRequest {
+  string worker_id = 1;
+  double cpu_utilization = 2;
+  double memory_utilization = 3;
+  double gpu_utilization = 4;
+  double network_latency_ms = 5;
+  double network_bandwidth_mbps = 6;
+  uint32 queue_length = 7;
+  double estimated_power_watts = 8;
+  bool available = 9;
+  double memory_bandwidth_utilization = 10;
+}
+
+message TelemetryResponse {
+  bool accepted = 1;
+  string message = 2;
+}
+
+message TaskRequest {
+  string task_id = 1;
+  string task_type = 2;
+  uint64 workload_size = 3;
+  uint64 memory_required_mb = 4;
+  bool requires_gpu = 5;
+  uint64 memory_traffic_bytes = 6;
+  uint64 input_size_bytes = 7;
+}
+
+message TaskResponse {
+  string task_id = 1;
+  bool success = 2;
+  double execution_time_ms = 3;
+  double estimated_energy_joules = 4;
+  string message = 5;
+}
+
+message WorkerStatusRequest {
+  string worker_id = 1;
+}
+
+message WorkerStatusResponse {
+  string worker_id = 1;
+  bool available = 2;
+  uint32 active_tasks = 3;
+  string status = 4;
+}
+
+message TelemetrySnapshot {
+  string worker_id = 1;
+  bool available = 2;
+  double cpu_utilization = 3;
+  double memory_utilization = 4;
+  double gpu_utilization = 5;
+  double network_latency_ms = 6;
+  double network_bandwidth_mbps = 7;
+  uint32 queue_length = 8;
+  double estimated_power_watts = 9;
+  double memory_bandwidth_utilization = 10;
+}

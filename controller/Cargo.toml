@@ -1,0 +1,18 @@
+﻿[package]
+name = "controller"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+scheduler-core = { path = "../scheduler-core" }
+anyhow.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+prost.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+protoc-bin-vendored.workspace = true

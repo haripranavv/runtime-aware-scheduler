@@ -1,0 +1,21 @@
+﻿[workspace]
+resolver = "2"
+
+members = [
+    "scheduler-core",
+    "controller",
+    "worker-agent",
+]
+
+[workspace.dependencies]
+anyhow = "1"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal"] }
+tonic = { version = "0.14.11", features = ["transport"] }
+tonic-prost = "0.14.11"
+tonic-prost-build = "0.14.11"
+protoc-bin-vendored = "3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
