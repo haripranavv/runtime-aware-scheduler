@@ -77,7 +77,7 @@ The architecture is intended to support both simulated heterogeneous workers and
 | Monitoring | Prometheus |
 | Persistence | PostgreSQL |
 | Containerization | Docker |
-| Development Environment | Windows 11 |
+| Development Environment | Linux |
 
 ## Current Implementation
 
