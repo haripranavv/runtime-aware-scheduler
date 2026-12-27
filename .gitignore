@@ -11,3 +11,10 @@ target/
 # IDE files
 .vscode/
 .idea/
+# Python virtual environments
+models/.venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]

@@ -1,0 +1,22 @@
+{
+  "is_synthetic": true,
+  "note": "Metrics are evaluated on held-out synthetic test samples, not real hardware measurements.",
+  "test_samples": 3600,
+  "metrics": {
+    "execution_time_ms": {
+      "mae": 2318.82080078125,
+      "rmse": 14674.366221407996,
+      "r2": 0.9054445028305054
+    },
+    "energy_joules": {
+      "mae": 275.2539367675781,
+      "rmse": 1752.6422196215633,
+      "r2": 0.8771122694015503
+    },
+    "network_overhead_ms": {
+      "mae": 37.40243148803711,
+      "rmse": 164.01134321480635,
+      "r2": 0.9585379362106323
+    }
+  }
+}

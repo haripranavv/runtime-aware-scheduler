@@ -1,5 +1,245 @@
 use crate::{NodeProfile, NodeTelemetry, SchedulingObjectives, TaskKind, Workload};
 
+pub const FEATURE_DIM: usize = 27;
+
+/// Returned when every candidate was excluded by the feasibility rules. Unlike the
+/// other ranking errors this one can clear once different workers are available.
+pub const NO_FEASIBLE_WORKERS: &str = "No feasible workers available";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PredictionOutput {
+    pub execution_time_ms: f64,
+    pub energy_joules: f64,
+    pub network_overhead_ms: f64,
+}
+
+impl PredictionOutput {
+    pub fn is_valid(&self) -> bool {
+        self.execution_time_ms.is_finite()
+            && self.energy_joules.is_finite()
+            && self.network_overhead_ms.is_finite()
+            && self.execution_time_ms >= 0.0
+            && self.energy_joules >= 0.0
+            && self.network_overhead_ms >= 0.0
+    }
+}
+
+pub trait ObjectivePredictor: Send + Sync {
+    fn predict(
+        &self,
+        profile: &NodeProfile,
+        telemetry: &NodeTelemetry,
+        workload: &Workload,
+    ) -> Result<PredictionOutput, String>;
+}
+
+/// Extracts the canonical 27-element feature vector expected by the ONNX MLP.
+pub fn extract_features(
+    profile: &NodeProfile,
+    telemetry: &NodeTelemetry,
+    workload: &Workload,
+) -> [f32; FEATURE_DIM] {
+    let gpu_memory_mb = if profile.has_gpu {
+        profile.gpu_memory_mb as f32
+    } else {
+        0.0
+    };
+    let gpu_compute_units = if profile.has_gpu {
+        profile.gpu_compute_units as f32
+    } else {
+        0.0
+    };
+    let gpu_utilization = if profile.has_gpu {
+        telemetry.gpu_utilization as f32
+    } else {
+        0.0
+    };
+
+    [
+        // Workload characteristics (9)
+        if workload.task_kind == TaskKind::CpuBound {
+            1.0
+        } else {
+            0.0
+        },
+        if workload.task_kind == TaskKind::MemoryBound {
+            1.0
+        } else {
+            0.0
+        },
+        if workload.task_kind == TaskKind::NetworkBound {
+            1.0
+        } else {
+            0.0
+        },
+        if workload.task_kind == TaskKind::GpuBound {
+            1.0
+        } else {
+            0.0
+        },
+        (workload.workload_size as f64).ln_1p() as f32,
+        workload.memory_required_mb as f32,
+        (workload.memory_traffic_bytes as f64).ln_1p() as f32,
+        (workload.input_size_bytes as f64).ln_1p() as f32,
+        if workload.requires_gpu { 1.0 } else { 0.0 },
+        // Worker hardware profile (10)
+        profile.cpu_cores as f32,
+        profile.memory_mb as f32,
+        profile.memory_bandwidth_gbps as f32,
+        if profile.has_gpu { 1.0 } else { 0.0 },
+        gpu_memory_mb,
+        gpu_compute_units,
+        profile.idle_power_watts as f32,
+        profile.max_power_watts as f32,
+        profile.base_latency_ms as f32,
+        profile.base_bandwidth_mbps as f32,
+        // Runtime telemetry (8)
+        telemetry.cpu_utilization as f32,
+        telemetry.memory_utilization as f32,
+        telemetry.memory_bandwidth_utilization as f32,
+        gpu_utilization,
+        telemetry.network_latency_ms as f32,
+        telemetry.network_bandwidth_mbps as f32,
+        telemetry.queue_length as f32,
+        telemetry.estimated_power_watts as f32,
+    ]
+}
+
+fn heuristic_estimate(
+    profile: &NodeProfile,
+    telemetry: &NodeTelemetry,
+    workload: &Workload,
+) -> PredictionOutput {
+    let execution_time_ms = estimate_execution_time(profile, telemetry, workload);
+
+    let transfer_time_ms = if workload.input_size_bytes == 0 {
+        0.0
+    } else {
+        workload.input_size_bytes as f64 * 8.0 / (telemetry.network_bandwidth_mbps * 1_000_000.0)
+            * 1000.0
+    };
+
+    let network_overhead_ms = telemetry.network_latency_ms + transfer_time_ms;
+    let energy_joules = telemetry.estimated_power_watts * execution_time_ms / 1000.0;
+
+    PredictionOutput {
+        execution_time_ms,
+        energy_joules,
+        network_overhead_ms,
+    }
+}
+
+fn filter_feasible_candidates<'a>(
+    candidates: &'a [WorkerCandidate],
+    workload: &Workload,
+    objectives: SchedulingObjectives,
+) -> Result<Vec<&'a WorkerCandidate>, &'static str> {
+    workload.validate()?;
+    objectives.validate()?;
+
+    if workload.task_kind == TaskKind::MemoryBound && workload.memory_traffic_bytes == 0 {
+        return Err("Memory-bound workload requires positive memory traffic");
+    }
+
+    if workload.task_kind == TaskKind::NetworkBound && workload.input_size_bytes == 0 {
+        return Err("Network-bound workload requires positive input size");
+    }
+
+    let mut feasible = Vec::new();
+
+    for candidate in candidates {
+        let profile = &candidate.profile;
+        let telemetry = &candidate.telemetry;
+
+        profile.validate()?;
+        telemetry.validate()?;
+
+        if profile.worker_id != telemetry.worker_id {
+            return Err("Worker profile and telemetry IDs do not match");
+        }
+
+        if !telemetry.available {
+            continue;
+        }
+
+        if (workload.requires_gpu || workload.task_kind == TaskKind::GpuBound) && !profile.has_gpu {
+            continue;
+        }
+
+        let available_memory = profile.memory_mb as f64 * (1.0 - telemetry.memory_utilization);
+
+        if workload.memory_required_mb as f64 > available_memory {
+            continue;
+        }
+
+        if workload.input_size_bytes > 0 && telemetry.network_bandwidth_mbps <= 0.0 {
+            continue;
+        }
+
+        if workload.task_kind == TaskKind::MemoryBound && profile.memory_bandwidth_gbps <= 0.0 {
+            continue;
+        }
+
+        if workload.task_kind == TaskKind::GpuBound && profile.gpu_compute_units == 0 {
+            continue;
+        }
+
+        feasible.push(candidate);
+    }
+
+    if feasible.is_empty() {
+        return Err(NO_FEASIBLE_WORKERS);
+    }
+
+    Ok(feasible)
+}
+
+fn finalize_rankings(
+    mut estimates: Vec<WorkerEstimate>,
+    objectives: SchedulingObjectives,
+) -> Vec<WorkerEstimate> {
+    let min_time = estimates
+        .iter()
+        .map(|e| e.execution_time_ms)
+        .fold(f64::INFINITY, f64::min);
+    let max_time = estimates
+        .iter()
+        .map(|e| e.execution_time_ms)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let min_energy = estimates
+        .iter()
+        .map(|e| e.energy_joules)
+        .fold(f64::INFINITY, f64::min);
+    let max_energy = estimates
+        .iter()
+        .map(|e| e.energy_joules)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let min_network = estimates
+        .iter()
+        .map(|e| e.network_overhead_ms)
+        .fold(f64::INFINITY, f64::min);
+    let max_network = estimates
+        .iter()
+        .map(|e| e.network_overhead_ms)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    for estimate in &mut estimates {
+        estimate.normalized_time = normalize(estimate.execution_time_ms, min_time, max_time);
+        estimate.normalized_energy = normalize(estimate.energy_joules, min_energy, max_energy);
+        estimate.normalized_network =
+            normalize(estimate.network_overhead_ms, min_network, max_network);
+
+        estimate.total_score = objectives.execution_time_weight * estimate.normalized_time
+            + objectives.energy_weight * estimate.normalized_energy
+            + objectives.network_weight * estimate.normalized_network;
+    }
+
+    estimates.sort_by(|a, b| a.total_score.total_cmp(&b.total_score));
+    estimates
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerCandidate {
     pub profile: NodeProfile,
@@ -155,7 +395,7 @@ pub fn rank_workers(
     }
 
     if estimates.is_empty() {
-        return Err("No feasible workers available");
+        return Err(NO_FEASIBLE_WORKERS);
     }
 
     // Find metric ranges for normalization.
@@ -206,6 +446,117 @@ pub fn rank_workers(
     estimates.sort_by(|a, b| a.total_score.total_cmp(&b.total_score));
 
     Ok(estimates)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PredictionSource {
+    Model,
+    HeuristicFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackReason {
+    ModelUnavailable,
+    InferenceError,
+    InvalidOutput,
+}
+
+impl FallbackReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ModelUnavailable => "model_unavailable",
+            Self::InferenceError => "inference_error",
+            Self::InvalidOutput => "invalid_output",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RankingOutcome {
+    pub estimates: Vec<WorkerEstimate>,
+    pub source: PredictionSource,
+    pub fallback_reason: Option<FallbackReason>,
+}
+
+pub fn rank_workers_with_predictor_detailed(
+    candidates: &[WorkerCandidate],
+    workload: &Workload,
+    objectives: SchedulingObjectives,
+    predictor: Option<&dyn ObjectivePredictor>,
+) -> Result<RankingOutcome, &'static str> {
+    let feasible = filter_feasible_candidates(candidates, workload, objectives)?;
+
+    // Attempt model-based prediction for every feasible worker; if any candidate
+    // fails or yields invalid values, fall back to heuristic estimates for all
+    // candidates so prediction sources are never mixed within one ranking.
+    let (predictions, fallback_reason) = match predictor {
+        None => (None, Some(FallbackReason::ModelUnavailable)),
+        Some(model) => {
+            let mut outputs = Vec::with_capacity(feasible.len());
+            let mut reason = None;
+            for candidate in &feasible {
+                match model.predict(&candidate.profile, &candidate.telemetry, workload) {
+                    Ok(pred) if pred.is_valid() => outputs.push(pred),
+                    Ok(_) => {
+                        reason = Some(FallbackReason::InvalidOutput);
+                        break;
+                    }
+                    Err(_) => {
+                        reason = Some(FallbackReason::InferenceError);
+                        break;
+                    }
+                }
+            }
+            if reason.is_some() {
+                (None, reason)
+            } else {
+                (Some(outputs), None)
+            }
+        }
+    };
+
+    let source = if predictions.is_some() {
+        PredictionSource::Model
+    } else {
+        PredictionSource::HeuristicFallback
+    };
+
+    let estimates = feasible
+        .iter()
+        .enumerate()
+        .map(|(idx, candidate)| {
+            let pred = match &predictions {
+                Some(ml_outputs) => ml_outputs[idx],
+                None => heuristic_estimate(&candidate.profile, &candidate.telemetry, workload),
+            };
+            WorkerEstimate {
+                worker_id: candidate.profile.worker_id.clone(),
+                execution_time_ms: pred.execution_time_ms,
+                energy_joules: pred.energy_joules,
+                network_overhead_ms: pred.network_overhead_ms,
+                normalized_time: 0.0,
+                normalized_energy: 0.0,
+                normalized_network: 0.0,
+                total_score: 0.0,
+            }
+        })
+        .collect();
+
+    Ok(RankingOutcome {
+        estimates: finalize_rankings(estimates, objectives),
+        source,
+        fallback_reason,
+    })
+}
+
+pub fn rank_workers_with_predictor(
+    candidates: &[WorkerCandidate],
+    workload: &Workload,
+    objectives: SchedulingObjectives,
+    predictor: Option<&dyn ObjectivePredictor>,
+) -> Result<Vec<WorkerEstimate>, &'static str> {
+    rank_workers_with_predictor_detailed(candidates, workload, objectives, predictor)
+        .map(|outcome| outcome.estimates)
 }
 
 pub fn select_worker(
@@ -438,5 +789,183 @@ mod tests {
         .unwrap();
 
         assert_eq!(estimates[0].worker_id, "idle-gpu");
+    }
+
+    struct MockPredictor {
+        result: Result<PredictionOutput, String>,
+    }
+
+    impl ObjectivePredictor for MockPredictor {
+        fn predict(
+            &self,
+            _profile: &NodeProfile,
+            _telemetry: &NodeTelemetry,
+            _workload: &Workload,
+        ) -> Result<PredictionOutput, String> {
+            self.result.clone()
+        }
+    }
+
+    struct WorkerSpecificPredictor;
+
+    impl ObjectivePredictor for WorkerSpecificPredictor {
+        fn predict(
+            &self,
+            profile: &NodeProfile,
+            _telemetry: &NodeTelemetry,
+            _workload: &Workload,
+        ) -> Result<PredictionOutput, String> {
+            // Invert heuristic preference to prove predictor outputs drive ranking
+            if profile.worker_id == "slow-worker" {
+                Ok(PredictionOutput {
+                    execution_time_ms: 10.0,
+                    energy_joules: 5.0,
+                    network_overhead_ms: 1.0,
+                })
+            } else {
+                Ok(PredictionOutput {
+                    execution_time_ms: 200.0,
+                    energy_joules: 50.0,
+                    network_overhead_ms: 5.0,
+                })
+            }
+        }
+    }
+
+    struct PartialInvalidPredictor;
+
+    impl ObjectivePredictor for PartialInvalidPredictor {
+        fn predict(
+            &self,
+            profile: &NodeProfile,
+            _telemetry: &NodeTelemetry,
+            _workload: &Workload,
+        ) -> Result<PredictionOutput, String> {
+            if profile.worker_id == "slow-worker" {
+                Ok(PredictionOutput {
+                    execution_time_ms: 10.0,
+                    energy_joules: 5.0,
+                    network_overhead_ms: 1.0,
+                })
+            } else {
+                Ok(PredictionOutput {
+                    execution_time_ms: f64::NAN,
+                    energy_joules: 50.0,
+                    network_overhead_ms: 5.0,
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn extract_features_matches_canonical_27_schema() {
+        let mut c = candidate("gpu-node", 12, true, true);
+        c.telemetry.cpu_utilization = 0.25;
+        c.telemetry.queue_length = 3;
+        let mut w = workload(TaskKind::GpuBound);
+        w.workload_size = 2_000_000;
+        w.input_size_bytes = 4_000_000;
+
+        let f = extract_features(&c.profile, &c.telemetry, &w);
+        assert_eq!(f.len(), FEATURE_DIM);
+        assert_eq!(f[0], 0.0); // CpuBound
+        assert_eq!(f[1], 0.0); // MemoryBound
+        assert_eq!(f[2], 0.0); // NetworkBound
+        assert_eq!(f[3], 1.0); // GpuBound
+        assert!((f[4] - (2_000_000.0_f64).ln_1p() as f32).abs() < 1e-5);
+        assert_eq!(f[5], 512.0); // memory_required_mb
+        assert_eq!(f[8], 1.0); // requires_gpu
+        assert_eq!(f[9], 12.0); // cpu_cores
+        assert_eq!(f[12], 1.0); // has_gpu
+        assert_eq!(f[19], 0.25); // cpu_utilization
+        assert_eq!(f[25], 3.0); // queue_length
+    }
+
+    #[test]
+    fn rank_workers_with_predictor_uses_valid_predictions() {
+        let candidates = vec![
+            candidate("slow-worker", 2, false, true),
+            candidate("fast-worker", 8, false, true),
+        ];
+        let predictor = WorkerSpecificPredictor;
+        let ranked = rank_workers_with_predictor(
+            &candidates,
+            &workload(TaskKind::CpuBound),
+            time_only_objectives(),
+            Some(&predictor),
+        )
+        .unwrap();
+
+        assert_eq!(ranked[0].worker_id, "slow-worker");
+        assert!((ranked[0].execution_time_ms - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rank_workers_with_predictor_falls_back_on_error_or_invalid_output() {
+        let candidates = vec![
+            candidate("slow-worker", 2, false, true),
+            candidate("fast-worker", 8, false, true),
+        ];
+        let w = workload(TaskKind::CpuBound);
+        let obj = time_only_objectives();
+        let baseline = rank_workers(&candidates, &w, obj).unwrap();
+
+        let err_predictor = MockPredictor {
+            result: Err("ONNX inference failed".into()),
+        };
+        let ranked_err =
+            rank_workers_with_predictor(&candidates, &w, obj, Some(&err_predictor)).unwrap();
+        assert_eq!(ranked_err[0].worker_id, baseline[0].worker_id);
+        assert!((ranked_err[0].execution_time_ms - baseline[0].execution_time_ms).abs() < 1e-9);
+
+        let partial_invalid = PartialInvalidPredictor;
+        let ranked_invalid =
+            rank_workers_with_predictor(&candidates, &w, obj, Some(&partial_invalid)).unwrap();
+        assert_eq!(ranked_invalid[0].worker_id, baseline[0].worker_id);
+        assert!((ranked_invalid[0].execution_time_ms - baseline[0].execution_time_ms).abs() < 1e-9);
+    }
+
+    #[test]
+    fn detailed_ranking_reports_model_and_fallback_reasons() {
+        let candidates = vec![
+            candidate("slow-worker", 2, false, true),
+            candidate("fast-worker", 8, false, true),
+        ];
+        let w = workload(TaskKind::CpuBound);
+        let obj = time_only_objectives();
+
+        let no_model = rank_workers_with_predictor_detailed(&candidates, &w, obj, None).unwrap();
+        assert_eq!(no_model.source, PredictionSource::HeuristicFallback);
+        assert_eq!(
+            no_model.fallback_reason,
+            Some(FallbackReason::ModelUnavailable)
+        );
+
+        let err_model = MockPredictor {
+            result: Err("boom".into()),
+        };
+        let err_outcome =
+            rank_workers_with_predictor_detailed(&candidates, &w, obj, Some(&err_model)).unwrap();
+        assert_eq!(err_outcome.source, PredictionSource::HeuristicFallback);
+        assert_eq!(
+            err_outcome.fallback_reason,
+            Some(FallbackReason::InferenceError)
+        );
+
+        let invalid_model = PartialInvalidPredictor;
+        let invalid_outcome =
+            rank_workers_with_predictor_detailed(&candidates, &w, obj, Some(&invalid_model))
+                .unwrap();
+        assert_eq!(invalid_outcome.source, PredictionSource::HeuristicFallback);
+        assert_eq!(
+            invalid_outcome.fallback_reason,
+            Some(FallbackReason::InvalidOutput)
+        );
+
+        let valid_model = WorkerSpecificPredictor;
+        let valid_outcome =
+            rank_workers_with_predictor_detailed(&candidates, &w, obj, Some(&valid_model)).unwrap();
+        assert_eq!(valid_outcome.source, PredictionSource::Model);
+        assert_eq!(valid_outcome.fallback_reason, None);
     }
 }

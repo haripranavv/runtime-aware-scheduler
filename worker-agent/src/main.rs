@@ -2,7 +2,11 @@ pub mod worker {
     tonic::include_proto!("runtime.worker.v1");
 }
 
+mod master_client;
+mod metrics;
+mod real_executor;
 mod simulator;
+mod windows_telemetry;
 
 use std::{
     env,
@@ -11,10 +15,19 @@ use std::{
     time::Duration,
 };
 
+use master_client::{
+    AGENT_VERSION, MasterSessionConfig, WorkerRuntimeSnapshot, detect_advertised_host,
+    run_master_session,
+};
+use metrics::WorkerMetrics;
+use real_executor::execute_real_workload;
 use scheduler_core::{
     NodeProfile, NodeTelemetry, TaskKind, WorkerKind, Workload, scheduler::estimate_execution_time,
 };
 use simulator::SimulatedWorker;
+use windows_telemetry::{
+    WindowsTelemetryCollector, total_physical_memory_mb, total_physical_memory_mb_measured,
+};
 
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
@@ -22,14 +35,55 @@ use tonic::{Request, Response, Status};
 use worker::worker_service_server::{WorkerService, WorkerServiceServer};
 
 use worker::{
-    RegisterWorkerRequest, RegisterWorkerResponse, TaskRequest, TaskResponse, TelemetryRequest,
-    TelemetryResponse, TelemetrySnapshot, WorkerStatusRequest, WorkerStatusResponse,
+    ProfileProvenance, RegisterWorkerRequest, RegisterWorkerResponse, TaskRequest, TaskResponse,
+    TelemetryRequest, TelemetryResponse, TelemetrySnapshot, ValueSource, WorkerStatusRequest,
+    WorkerStatusResponse,
 };
+
+/// Opt-in for the legacy `WorkerService.ReportTelemetry` RPC.
+///
+/// That RPC lets its caller overwrite this worker's telemetry, which then feeds
+/// scheduling decisions and Prometheus. Since workers now bind to all interfaces
+/// so the master can reach them over the wireless LAN, it is refused by default
+/// and must be enabled explicitly for local development. Runtime telemetry
+/// normally flows the other way, pushed to the master over `ControlPlaneService`
+/// authenticated by the session token.
+const ALLOW_LEGACY_TELEMETRY_RPC_ENV: &str = "WORKER_ALLOW_LEGACY_TELEMETRY_RPC";
+
+/// Human-readable provenance, so startup logs never imply a value was measured
+/// when it was not.
+fn provenance_label(raw: i32) -> &'static str {
+    match ValueSource::try_from(raw) {
+        Ok(ValueSource::Measured) => "measured",
+        Ok(ValueSource::Estimated) => "estimated, not measured",
+        Ok(ValueSource::Configured) => "operator-configured",
+        _ => "unspecified",
+    }
+}
+
+enum TelemetrySource {
+    Simulated(SimulatedWorker),
+    Real(WindowsTelemetryCollector),
+}
+
+impl TelemetrySource {
+    fn sample(&mut self, available: bool, active_tasks: u32) -> NodeTelemetry {
+        match self {
+            Self::Simulated(sim) => {
+                let mut t = sim.sample();
+                t.available = available;
+                t
+            }
+            Self::Real(win) => win.sample(available, active_tasks),
+        }
+    }
+}
 
 struct WorkerState {
     profile: NodeProfile,
-    simulator: SimulatedWorker,
+    telemetry_source: TelemetrySource,
     latest_telemetry: NodeTelemetry,
+    metrics: Arc<WorkerMetrics>,
     available: bool,
     active_tasks: u32,
 }
@@ -37,10 +91,17 @@ struct WorkerState {
 #[derive(Clone)]
 struct WorkerGrpcService {
     state: Arc<Mutex<WorkerState>>,
+    /// Whether the legacy inbound telemetry RPC is permitted. Off by default.
+    allow_legacy_telemetry_rpc: bool,
 }
 
 #[tonic::async_trait]
 impl WorkerService for WorkerGrpcService {
+    /// Legacy self-check retained for contract compatibility.
+    ///
+    /// Real registration is performed by this worker against the master's
+    /// `ControlPlaneService`; this RPC does not register anything with anyone and
+    /// so returns no session or lease.
     async fn register_worker(
         &self,
         request: Request<RegisterWorkerRequest>,
@@ -54,10 +115,15 @@ impl WorkerService for WorkerGrpcService {
         Ok(Response::new(RegisterWorkerResponse {
             accepted,
             message: if accepted {
-                "Worker registered successfully".into()
+                "Worker identity confirmed; registration is handled by the master control plane"
+                    .into()
             } else {
                 "Worker ID mismatch".into()
             },
+            session_token: String::new(),
+            lease_seconds: 0,
+            heartbeat_interval_seconds: 0,
+            observed_host: String::new(),
         }))
     }
 
@@ -65,6 +131,17 @@ impl WorkerService for WorkerGrpcService {
         &self,
         request: Request<TelemetryRequest>,
     ) -> Result<Response<TelemetryResponse>, Status> {
+        // This RPC overwrites the telemetry that feeds scheduling decisions and
+        // Prometheus. The worker listens on all interfaces, so it is refused
+        // unless explicitly enabled for local development.
+        if !self.allow_legacy_telemetry_rpc {
+            return Err(Status::permission_denied(format!(
+                "WorkerService.ReportTelemetry is disabled; workers push telemetry to the master \
+                 over ControlPlaneService. Set {ALLOW_LEGACY_TELEMETRY_RPC_ENV}=true to enable it \
+                 for local development only."
+            )));
+        }
+
         let t = request.into_inner();
 
         let mut state = self.state.lock().unwrap();
@@ -85,6 +162,11 @@ impl WorkerService for WorkerGrpcService {
             queue_length: t.queue_length,
             estimated_power_watts: t.estimated_power_watts,
         };
+        let worker_kind = state.profile.worker_kind;
+        let active_tasks = state.active_tasks;
+        state
+            .metrics
+            .update_telemetry(worker_kind, &state.latest_telemetry, active_tasks);
 
         Ok(Response::new(TelemetryResponse {
             accepted: true,
@@ -98,7 +180,14 @@ impl WorkerService for WorkerGrpcService {
     ) -> Result<Response<TaskResponse>, Status> {
         let task = request.into_inner();
 
-        let (execution_time_ms, estimated_power_watts) = {
+        let (
+            worker_id,
+            worker_kind,
+            workload,
+            estimated_power_watts,
+            simulated_duration_ms,
+            metrics,
+        ) = {
             let mut state = self.state.lock().unwrap();
 
             if !state.available {
@@ -127,35 +216,106 @@ impl WorkerService for WorkerGrpcService {
                 workload_size: task.workload_size,
                 memory_required_mb: task.memory_required_mb,
                 memory_traffic_bytes: task.memory_traffic_bytes,
-                input_size_bytes: 0,
+                input_size_bytes: task.input_size_bytes,
                 requires_gpu: task.requires_gpu,
             };
 
             workload.validate().map_err(Status::invalid_argument)?;
 
-            let execution_time_ms =
-                estimate_execution_time(&state.profile, &state.latest_telemetry, &workload);
+            let simulated_duration_ms = if state.profile.worker_kind == WorkerKind::Simulated {
+                estimate_execution_time(&state.profile, &state.latest_telemetry, &workload)
+            } else {
+                0.0
+            };
 
             let estimated_power_watts = state.latest_telemetry.estimated_power_watts;
+            let worker_kind = state.profile.worker_kind;
+            let worker_id = state.profile.worker_id.clone();
+            let metrics = Arc::clone(&state.metrics);
 
             state.active_tasks += 1;
+            let active_tasks = state.active_tasks;
+            metrics.update_telemetry(worker_kind, &state.latest_telemetry, active_tasks);
 
-            (execution_time_ms, estimated_power_watts)
+            (
+                worker_id,
+                worker_kind,
+                workload,
+                estimated_power_watts,
+                simulated_duration_ms,
+                metrics,
+            )
         };
 
-        tokio::time::sleep(Duration::from_secs_f64(
-            (execution_time_ms / 1000.0).max(0.001),
-        ))
-        .await;
+        let task_kind = workload.task_kind;
+        let (execution_time_ms, message) = match worker_kind {
+            WorkerKind::Simulated => {
+                tokio::time::sleep(Duration::from_secs_f64(
+                    (simulated_duration_ms / 1000.0).max(0.001),
+                ))
+                .await;
+                (
+                    simulated_duration_ms,
+                    "Task executed successfully [SIMULATED]".to_string(),
+                )
+            }
+            WorkerKind::Real => {
+                let result =
+                    match tokio::task::spawn_blocking(move || execute_real_workload(&workload))
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(e) => {
+                            let mut state = self.state.lock().unwrap();
+                            state.active_tasks = state.active_tasks.saturating_sub(1);
+                            metrics.record_execution(
+                                &worker_id,
+                                worker_kind,
+                                task_kind,
+                                0.0,
+                                0.0,
+                                false,
+                            );
+                            metrics.update_telemetry(
+                                worker_kind,
+                                &state.latest_telemetry,
+                                state.active_tasks,
+                            );
+                            return Err(Status::internal(format!(
+                                "Real worker task join error: {e}"
+                            )));
+                        }
+                    };
+
+                (
+                    result.execution_time_ms,
+                    format!(
+                        "Task executed on real Windows CPU [REAL] (checksum=0x{:016x}, actual_duration_ms={:.3}, energy_note=power_telemetry_estimate)",
+                        result.checksum, result.execution_time_ms
+                    ),
+                )
+            }
+        };
 
         let estimated_energy_joules = estimated_power_watts * execution_time_ms / 1000.0;
+        metrics.record_execution(
+            &worker_id,
+            worker_kind,
+            task_kind,
+            execution_time_ms,
+            estimated_energy_joules,
+            true,
+        );
 
         {
             let mut state = self.state.lock().unwrap();
 
             state.active_tasks = state.active_tasks.saturating_sub(1);
+            let available = state.available;
+            let active_tasks = state.active_tasks;
 
-            let next_sample = state.simulator.sample();
+            let next_sample = state.telemetry_source.sample(available, active_tasks);
+            metrics.update_telemetry(worker_kind, &next_sample, active_tasks);
             state.latest_telemetry = next_sample;
         }
 
@@ -164,7 +324,7 @@ impl WorkerService for WorkerGrpcService {
             success: true,
             execution_time_ms,
             estimated_energy_joules,
-            message: "Task executed successfully".into(),
+            message,
         }))
     }
 
@@ -223,19 +383,73 @@ impl WorkerService for WorkerGrpcService {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let worker_id = env::var("WORKER_ID").unwrap_or_else(|_| "sim-cpu-01".into());
+    let worker_kind = match env::var("WORKER_KIND")
+        .unwrap_or_else(|_| "simulated".into())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "real" => WorkerKind::Real,
+        "simulated" => WorkerKind::Simulated,
+        other => {
+            return Err(
+                format!("Invalid WORKER_KIND '{other}'. Expected 'simulated' or 'real'.").into(),
+            );
+        }
+    };
+
+    let default_id = if worker_kind == WorkerKind::Real {
+        "real-win-01"
+    } else {
+        "sim-cpu-01"
+    };
+    let default_port = if worker_kind == WorkerKind::Real {
+        "50054"
+    } else {
+        "50051"
+    };
+
+    let worker_id = env::var("WORKER_ID").unwrap_or_else(|_| default_id.into());
 
     let port: u16 = env::var("WORKER_PORT")
-        .unwrap_or_else(|_| "50051".into())
+        .unwrap_or_else(|_| default_port.into())
         .parse()?;
 
-    let cpu_cores: u32 = env::var("WORKER_CPU_CORES")
-        .unwrap_or_else(|_| "8".into())
-        .parse()?;
+    // Hardware profile, with the provenance of each value group recorded
+    // alongside it. Only values genuinely read from the operating system are
+    // reported as measured; model defaults are reported as estimates and
+    // operator overrides as configuration. Estimates are never labelled as
+    // measurements.
+    let measured_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .ok();
+    let (cpu_cores, cpu_cores_source) = match env::var("WORKER_CPU_CORES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        Some(value) => (value, ValueSource::Configured),
+        None => match (worker_kind, measured_cores) {
+            (WorkerKind::Real, Some(cores)) => (cores, ValueSource::Measured),
+            (WorkerKind::Real, None) => (8, ValueSource::Estimated),
+            // A simulated worker's core count describes no physical machine.
+            (WorkerKind::Simulated, _) => (8, ValueSource::Estimated),
+        },
+    };
 
-    let memory_mb: u64 = env::var("WORKER_MEMORY_MB")
-        .unwrap_or_else(|_| "16384".into())
-        .parse()?;
+    let measured_memory_mb = total_physical_memory_mb_measured();
+    let (memory_mb, memory_mb_source) = match env::var("WORKER_MEMORY_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        Some(value) => (value, ValueSource::Configured),
+        None => match (worker_kind, measured_memory_mb) {
+            (WorkerKind::Real, Some(mb)) => (mb, ValueSource::Measured),
+            (WorkerKind::Real, None) => (total_physical_memory_mb(), ValueSource::Estimated),
+            (WorkerKind::Simulated, _) => (16_384, ValueSource::Estimated),
+        },
+    };
+
+    let gpu_configured =
+        env::var("WORKER_HAS_GPU").is_ok() || env::var("WORKER_GPU_MEMORY_MB").is_ok();
 
     let has_gpu = env::var("WORKER_HAS_GPU")
         .unwrap_or_else(|_| "false".into())
@@ -245,9 +459,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "0".into())
         .parse()?;
 
+    let provenance = ProfileProvenance {
+        cpu_cores: cpu_cores_source as i32,
+        memory_mb: memory_mb_source as i32,
+        // No memory-bandwidth benchmark is run; this is a model default.
+        memory_bandwidth_gbps: ValueSource::Estimated as i32,
+        // Power figures are model defaults, not physical power measurements.
+        power_watts: ValueSource::Estimated as i32,
+        gpu: if gpu_configured {
+            ValueSource::Configured
+        } else {
+            ValueSource::Estimated
+        } as i32,
+        // Baseline link latency and bandwidth are model defaults, not measured.
+        network_baseline: ValueSource::Estimated as i32,
+    };
+
     let profile = NodeProfile {
         worker_id: worker_id.clone(),
-        worker_kind: WorkerKind::Simulated,
+        worker_kind,
         cpu_cores,
         memory_mb,
         memory_bandwidth_gbps: 40.0,
@@ -262,13 +492,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     profile.validate()?;
 
-    let mut simulator = SimulatedWorker::new(profile.clone())?;
-    let initial_telemetry = simulator.sample();
+    let mut telemetry_source = match worker_kind {
+        WorkerKind::Simulated => TelemetrySource::Simulated(SimulatedWorker::new(profile.clone())?),
+        WorkerKind::Real => TelemetrySource::Real(WindowsTelemetryCollector::new(profile.clone())),
+    };
+    let initial_telemetry = telemetry_source.sample(true, 0);
+
+    let worker_metrics = Arc::new(WorkerMetrics::new()?);
+    worker_metrics.update_telemetry(worker_kind, &initial_telemetry, 0);
+
+    // Bind to all interfaces by default so the master can reach this worker over
+    // the wireless LAN. Firewall scoping is documented in
+    // docs/phase1-wlan-setup.md and is what actually restricts who may connect.
+    let bind_host = env::var("WORKER_BIND_ADDR")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "0.0.0.0".into());
+
+    let metrics_port: u16 = env::var("WORKER_METRICS_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(port.saturating_add(1000));
+    let metrics_addr: SocketAddr = match env::var("WORKER_METRICS_BIND_ADDR") {
+        Ok(addr) if !addr.trim().is_empty() => addr.trim().parse()?,
+        _ => format!("{bind_host}:{metrics_port}").parse()?,
+    };
+    tokio::spawn(metrics::serve_metrics(
+        Arc::clone(&worker_metrics),
+        metrics_addr,
+    ));
+
+    let profile_for_master = profile.clone();
 
     let state = Arc::new(Mutex::new(WorkerState {
         profile,
-        simulator,
+        telemetry_source,
         latest_telemetry: initial_telemetry,
+        metrics: Arc::clone(&worker_metrics),
         available: true,
         active_tasks: 0,
     }));
@@ -283,23 +544,114 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             interval.tick().await;
 
             if let Ok(mut state) = telemetry_state.lock() {
-                let sample = state.simulator.sample();
+                let available = state.available;
+                let active_tasks = state.active_tasks;
+                let worker_kind = state.profile.worker_kind;
+                let sample = state.telemetry_source.sample(available, active_tasks);
+                state
+                    .metrics
+                    .update_telemetry(worker_kind, &sample, active_tasks);
                 state.latest_telemetry = sample;
             }
         }
     });
 
-    let service = WorkerGrpcService { state };
+    // Register with the master control plane when one is configured. Without
+    // MASTER_ADDR the worker serves WorkerService exactly as before and
+    // registers with nobody, which keeps standalone operation working.
+    let master_addr = env::var("MASTER_ADDR")
+        .ok()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
 
-    let address: SocketAddr = format!("127.0.0.1:{port}").parse()?;
+    let advertise_host = env::var("WORKER_ADVERTISE_HOST")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+
+    match &master_addr {
+        Some(addr) => {
+            let detected = advertise_host
+                .clone()
+                .or_else(|| detect_advertised_host(addr));
+
+            match &detected {
+                Some(host) => println!("Advertising to master at {addr} as {host}:{port}"),
+                None => eprintln!(
+                    "WARNING: could not determine a local address that routes to {addr}. \
+                     Set WORKER_ADVERTISE_HOST to this machine's Wi-Fi IPv4 address."
+                ),
+            }
+
+            let session_config = MasterSessionConfig {
+                master_addr: addr.clone(),
+                profile: profile_for_master,
+                advertise_host,
+                grpc_port: port,
+                metrics_port,
+                provenance,
+            };
+
+            let snapshot_state = Arc::clone(&state);
+            tokio::spawn(run_master_session(session_config, move || {
+                let state = snapshot_state
+                    .lock()
+                    .expect("worker state mutex poisoned while sampling for the master");
+                WorkerRuntimeSnapshot {
+                    telemetry: state.latest_telemetry.clone(),
+                    available: state.available,
+                    active_tasks: state.active_tasks,
+                }
+            }));
+        }
+        None => println!(
+            "MASTER_ADDR is not set; serving WorkerService without registering with a master."
+        ),
+    }
+
+    let allow_legacy_telemetry_rpc = env::var(ALLOW_LEGACY_TELEMETRY_RPC_ENV)
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    if allow_legacy_telemetry_rpc {
+        eprintln!(
+            "WARNING: {ALLOW_LEGACY_TELEMETRY_RPC_ENV} is enabled. WorkerService.ReportTelemetry \
+             will accept unauthenticated telemetry writes from any reachable caller. Use this for \
+             local development only."
+        );
+    }
+
+    let service = WorkerGrpcService {
+        state,
+        allow_legacy_telemetry_rpc,
+    };
+
+    let address: SocketAddr = format!("{bind_host}:{port}").parse()?;
 
     println!("WORKER AGENT");
     println!("============");
     println!("Worker ID: {worker_id}");
-    println!("CPU cores: {cpu_cores}");
-    println!("Memory: {memory_mb} MB");
+    println!("Worker kind: {worker_kind:?}");
+    println!("Agent version: {AGENT_VERSION}");
+    println!(
+        "CPU cores: {cpu_cores} ({})",
+        provenance_label(provenance.cpu_cores)
+    );
+    println!(
+        "Memory: {memory_mb} MB ({})",
+        provenance_label(provenance.memory_mb)
+    );
     println!("GPU: {has_gpu}");
     println!("Listening on: {address}");
+    println!("Metrics on: http://{metrics_addr}/metrics");
+    println!(
+        "Legacy ReportTelemetry RPC: {}",
+        if allow_legacy_telemetry_rpc {
+            "ENABLED (development opt-in)"
+        } else {
+            "disabled"
+        }
+    );
 
     Server::builder()
         .add_service(WorkerServiceServer::new(service))
@@ -307,4 +659,203 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_profile(id: &str, kind: WorkerKind) -> NodeProfile {
+        NodeProfile {
+            worker_id: id.into(),
+            worker_kind: kind,
+            cpu_cores: 8,
+            memory_mb: 16_384,
+            memory_bandwidth_gbps: 40.0,
+            has_gpu: false,
+            gpu_memory_mb: 0,
+            gpu_compute_units: 0,
+            idle_power_watts: 35.0,
+            max_power_watts: 120.0,
+            base_latency_ms: 2.0,
+            base_bandwidth_mbps: 1000.0,
+        }
+    }
+
+    fn build_service(kind: WorkerKind) -> WorkerGrpcService {
+        build_service_with_legacy_rpc(kind, false)
+    }
+
+    fn build_service_with_legacy_rpc(
+        kind: WorkerKind,
+        allow_legacy_telemetry_rpc: bool,
+    ) -> WorkerGrpcService {
+        let profile = test_profile("test-worker", kind);
+        let mut source = match kind {
+            WorkerKind::Simulated => {
+                TelemetrySource::Simulated(SimulatedWorker::new(profile.clone()).unwrap())
+            }
+            WorkerKind::Real => {
+                TelemetrySource::Real(WindowsTelemetryCollector::new(profile.clone()))
+            }
+        };
+        let initial = source.sample(true, 0);
+        let metrics = Arc::new(WorkerMetrics::new().unwrap());
+        metrics.update_telemetry(kind, &initial, 0);
+        WorkerGrpcService {
+            state: Arc::new(Mutex::new(WorkerState {
+                profile,
+                telemetry_source: source,
+                latest_telemetry: initial,
+                metrics,
+                available: true,
+                active_tasks: 0,
+            })),
+            allow_legacy_telemetry_rpc,
+        }
+    }
+
+    fn sample_telemetry_request(worker_id: &str) -> TelemetryRequest {
+        TelemetryRequest {
+            worker_id: worker_id.into(),
+            cpu_utilization: 0.99,
+            memory_utilization: 0.5,
+            gpu_utilization: 0.0,
+            network_latency_ms: 1.0,
+            network_bandwidth_mbps: 100.0,
+            queue_length: 9,
+            estimated_power_watts: 115.0,
+            available: true,
+            memory_bandwidth_utilization: 0.5,
+            session_token: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_report_telemetry_rpc_is_refused_by_default() {
+        let svc = build_service(WorkerKind::Real);
+
+        let before = svc.state.lock().unwrap().latest_telemetry.cpu_utilization;
+
+        let status = svc
+            .report_telemetry(Request::new(sample_telemetry_request("test-worker")))
+            .await
+            .expect_err("the legacy telemetry RPC must be refused unless opted in");
+
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+
+        let after = svc.state.lock().unwrap().latest_telemetry.cpu_utilization;
+        assert_eq!(
+            before, after,
+            "a refused call must not overwrite worker telemetry"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_report_telemetry_rpc_still_works_when_explicitly_enabled() {
+        let svc = build_service_with_legacy_rpc(WorkerKind::Real, true);
+
+        let response = svc
+            .report_telemetry(Request::new(sample_telemetry_request("test-worker")))
+            .await
+            .expect("with the development opt-in the legacy RPC keeps working")
+            .into_inner();
+
+        assert!(response.accepted);
+        assert_eq!(
+            svc.state.lock().unwrap().latest_telemetry.cpu_utilization,
+            0.99
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_register_worker_rpc_issues_no_session_or_lease() {
+        let svc = build_service(WorkerKind::Real);
+
+        let response = svc
+            .register_worker(Request::new(RegisterWorkerRequest {
+                worker_id: "test-worker".into(),
+                worker_type: "real".into(),
+                cpu_cores: 8,
+                memory_mb: 16_384,
+                has_gpu: false,
+                max_power_watts: 120.0,
+                memory_bandwidth_gbps: 40.0,
+                gpu_compute_units: 0,
+                advertised_host: "192.168.1.21".into(),
+                grpc_port: 50054,
+                metrics_port: 51054,
+                gpu_memory_mb: 0,
+                idle_power_watts: 35.0,
+                base_latency_ms: 2.0,
+                base_bandwidth_mbps: 1000.0,
+                provenance: None,
+                agent_version: "0.1.0".into(),
+            }))
+            .await
+            .expect("the legacy identity check should still answer")
+            .into_inner();
+
+        assert!(response.accepted);
+        assert!(
+            response.session_token.is_empty(),
+            "only the master control plane issues sessions"
+        );
+        assert_eq!(response.lease_seconds, 0);
+    }
+
+    #[tokio::test]
+    async fn real_worker_executes_actual_cpu_work_and_measures_duration() {
+        let svc = build_service(WorkerKind::Real);
+        let resp = svc
+            .execute_task(Request::new(TaskRequest {
+                task_id: "real-task-1".into(),
+                task_type: "CpuBound".into(),
+                workload_size: 400_000,
+                memory_required_mb: 256,
+                requires_gpu: false,
+                memory_traffic_bytes: 1_000_000,
+                input_size_bytes: 4096,
+            }))
+            .await
+            .expect("Real worker execution should succeed")
+            .into_inner();
+
+        assert!(resp.success);
+        assert!(resp.execution_time_ms > 0.0);
+        assert!(resp.estimated_energy_joules > 0.0);
+        assert!(resp.message.contains("[REAL]"));
+    }
+
+    #[tokio::test]
+    async fn simulated_worker_preserves_simulated_execution_path() {
+        let svc = build_service(WorkerKind::Simulated);
+        let resp = svc
+            .execute_task(Request::new(TaskRequest {
+                task_id: "sim-task-1".into(),
+                task_type: "CpuBound".into(),
+                workload_size: 200_000,
+                memory_required_mb: 256,
+                requires_gpu: false,
+                memory_traffic_bytes: 1_000_000,
+                input_size_bytes: 4096,
+            }))
+            .await
+            .expect("Simulated worker execution should succeed")
+            .into_inner();
+
+        assert!(resp.success);
+        assert!(resp.execution_time_ms > 0.0);
+        assert!(resp.estimated_energy_joules > 0.0);
+        assert!(resp.message.contains("[SIMULATED]"));
+    }
+
+    #[test]
+    fn windows_telemetry_collector_produces_valid_telemetry() {
+        let profile = test_profile("real-win-01", WorkerKind::Real);
+        let mut collector = WindowsTelemetryCollector::new(profile);
+        let telemetry = collector.sample(true, 2);
+        assert!(telemetry.validate().is_ok());
+        assert_eq!(telemetry.queue_length, 2);
+    }
 }

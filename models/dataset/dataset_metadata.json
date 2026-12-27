@@ -1,0 +1,71 @@
+{
+  "is_synthetic": true,
+  "data_source": "Analytical/heuristic synthetic workload-worker simulator",
+  "seed": 42,
+  "num_samples": 24000,
+  "num_features": 27,
+  "num_targets": 3,
+  "feature_names": [
+    "task_kind_cpu_bound",
+    "task_kind_memory_bound",
+    "task_kind_network_bound",
+    "task_kind_gpu_bound",
+    "workload_size_log1p",
+    "memory_required_mb",
+    "memory_traffic_bytes_log1p",
+    "input_size_bytes_log1p",
+    "requires_gpu",
+    "cpu_cores",
+    "memory_mb",
+    "memory_bandwidth_gbps",
+    "has_gpu",
+    "gpu_memory_mb",
+    "gpu_compute_units",
+    "idle_power_watts",
+    "max_power_watts",
+    "base_latency_ms",
+    "base_bandwidth_mbps",
+    "cpu_utilization",
+    "memory_utilization",
+    "memory_bandwidth_utilization",
+    "gpu_utilization",
+    "network_latency_ms",
+    "network_bandwidth_mbps",
+    "queue_length",
+    "estimated_power_watts"
+  ],
+  "target_names": [
+    "execution_time_ms",
+    "energy_joules",
+    "network_overhead_ms"
+  ],
+  "task_kinds": [
+    "CpuBound",
+    "MemoryBound",
+    "NetworkBound",
+    "GpuBound"
+  ],
+  "target_summary": {
+    "execution_time_ms": {
+      "min": 2.8239855766296387,
+      "median": 698.1118774414062,
+      "mean": 14727.4921875,
+      "p95": 73368.6875,
+      "max": 1541514.5
+    },
+    "energy_joules": {
+      "min": 0.3475443124771118,
+      "median": 86.11415100097656,
+      "mean": 1567.0123291015625,
+      "p95": 7565.765625,
+      "max": 106960.390625
+    },
+    "network_overhead_ms": {
+      "min": 0.5910079479217529,
+      "median": 55.606781005859375,
+      "mean": 334.13165283203125,
+      "p95": 1697.7332763671875,
+      "max": 15726.328125
+    }
+  }
+}

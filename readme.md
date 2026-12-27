@@ -73,10 +73,10 @@ The architecture is intended to support both simulated heterogeneous workers and
 | Asynchronous Runtime | Tokio |
 | Communication | gRPC, Tonic, Protocol Buffers |
 | ML Model Training | PyTorch |
-| ML Model Inference | ONNX |
+| ML Model Inference | ONNX Runtime |
 | Monitoring | Prometheus |
 | Persistence | PostgreSQL |
-| Containerization | Docker |
+| Containerization | Docker (planned) |
 | Development Environment | Linux |
 
 ## Current Implementation
@@ -136,11 +136,21 @@ The controller and worker agents communicate through gRPC using Protocol Buffers
 
 The current worker service defines operations for:
 
-- Worker registration.
-- Telemetry reporting.
+- Worker registration (legacy identity check).
+- Telemetry reporting (legacy, disabled by default).
 - Telemetry retrieval.
 - Task execution.
 - Worker status retrieval.
+
+The controller also serves a control-plane service that workers call to:
+
+- Register themselves, with their hardware profile and network address.
+- Send heartbeats that keep their scheduling lease valid.
+- Push runtime telemetry.
+
+A worker whose lease lapses is withdrawn from scheduling. A worker whose network address changes must register again and receives a new session token.
+
+Traffic is plaintext and registration is unauthenticated, so run the system only on a trusted private network. See [the wireless LAN setup guide](docs/phase1-wlan-setup.md).
 
 ### 5. Worker Simulation
 
@@ -157,6 +167,23 @@ A Rust-based worker simulator generates changing runtime telemetry, including:
 
 Multiple worker configurations can be launched using environment variables.
 
+### 6. Real Windows Workers
+
+With `WORKER_KIND=real`, a worker runs actual CPU computation, measures its duration, and reports CPU and memory utilization read from Windows. Power, memory bandwidth, and network figures are still estimates.
+
+### 7. Model-Based Prediction
+
+A PyTorch model trained on synthetic data is exported to ONNX and used by the controller to predict execution time, energy, and network overhead. If the model is missing or returns invalid values, the controller falls back to the heuristic estimates. See [the model documentation](models/README.md).
+
+### 8. Task Deferral
+
+A task that no current worker can run is deferred and retried when a suitable worker becomes available, without holding up other tasks. Deferred tasks are kept in memory only and are lost when the controller restarts.
+
+### 9. Persistence and Monitoring
+
+- With `DATABASE_URL` set, the controller records scheduling decisions, worker estimates, telemetry snapshots, and executions in PostgreSQL. Without it, scheduling continues and nothing is recorded.
+- The controller and workers expose Prometheus metrics, by default on port 9090 and on the worker's port plus 1000.
+
 ## Repository Structure
 
 ```text
@@ -164,7 +191,14 @@ runtime-aware-scheduler/
 │
 ├── controller/
 │   ├── src/
-│   │   └── main.rs
+│   │   ├── main.rs
+│   │   ├── channel_pool.rs
+│   │   ├── control_plane.rs
+│   │   ├── db.rs
+│   │   ├── metrics.rs
+│   │   ├── predictor.rs
+│   │   ├── registry.rs
+│   │   └── task_loop.rs
 │   ├── build.rs
 │   └── Cargo.toml
 │
@@ -177,21 +211,37 @@ runtime-aware-scheduler/
 ├── worker-agent/
 │   ├── src/
 │   │   ├── main.rs
-│   │   └── simulator.rs
+│   │   ├── master_client.rs
+│   │   ├── metrics.rs
+│   │   ├── real_executor.rs
+│   │   ├── simulator.rs
+│   │   └── windows_telemetry.rs
 │   ├── build.rs
 │   └── Cargo.toml
 │
 ├── proto/
 │   └── worker.proto
 │
+├── migrations/
+│   └── 0001_initial_schema.sql
+│
 ├── models/
-├── config/
-├── benchmarks/
-├── tests/
+│   ├── artifacts/
+│   ├── dataset/
+│   ├── export/
+│   ├── inference/
+│   ├── training/
+│   ├── README.md
+│   └── requirements.txt
+│
+├── docs/
+│   └── phase1-wlan-setup.md
 │
 ├── Cargo.toml
 ├── Cargo.lock
-└── .gitignore
+├── .gitattributes
+├── .gitignore
+└── readme.md
 ```
 
 ## Getting Started
@@ -222,6 +272,17 @@ cargo check --workspace
 cargo test --workspace
 ```
 
+Two further tests need PostgreSQL and are skipped by default. They leave rows behind, so point them at a disposable database:
+
+```powershell
+$env:DATABASE_URL = "postgres://postgres@127.0.0.1:5432/scheduler_test"
+cargo test -p controller live_postgres -- --ignored
+```
+
+### Run the System
+
+See [the wireless LAN setup guide](docs/phase1-wlan-setup.md) for environment variables, firewall rules, and startup commands.
+
 ### Format the Code
 
 ```bash
@@ -230,7 +291,7 @@ cargo fmt --all
 
 ## Development Roadmap
 
-The following components are part of the planned development scope and are not yet represented as completed integrations.
+Checked items are implemented; unchecked items are planned.
 
 - [x] Rust scheduling core.
 - [x] Worker capability and telemetry models.
@@ -238,12 +299,16 @@ The following components are part of the planned development scope and are not y
 - [x] Task-aware estimation for CPU, memory, network, and GPU workloads.
 - [x] gRPC worker service foundation.
 - [x] Rust-based worker telemetry simulator.
-- [ ] Complete end-to-end task input metadata propagation.
-- [ ] Hybrid execution with simulated and real Windows workers.
-- [ ] PyTorch-based scheduling model training.
-- [ ] ONNX-based inference integration.
-- [ ] Prometheus monitoring and metrics.
-- [ ] PostgreSQL persistence.
+- [x] Complete end-to-end task input metadata propagation.
+- [x] Hybrid execution with simulated and real Windows workers.
+- [x] PyTorch-based scheduling model training (synthetic data).
+- [x] ONNX-based inference integration.
+- [x] Prometheus monitoring and metrics.
+- [x] PostgreSQL persistence.
+- [x] Dynamic worker registration, heartbeats, and address-change handling.
+- [x] Task deferral when no suitable worker is available.
+- [ ] Validation across separate machines on a wireless LAN.
+- [ ] Memory-bandwidth unit correction and model retraining.
 - [ ] Docker packaging.
 - [ ] Benchmarking against baseline scheduling algorithms.
 - [ ] Performance evaluation and experimental analysis.
@@ -256,11 +321,13 @@ The framework is intended to support experimental evaluation of scheduling decis
 
 ## Current Limitations
 
-- Execution-time estimates currently use heuristic resource-capacity models.
+- The prediction model is trained on synthetic data generated from heuristic resource-capacity formulas, not on measurements.
+- Memory-bound execution-time estimates are about 1,000 times too high because of a unit error in the memory-bandwidth formula. The training data uses the same formula, so memory-bound results should not be used for benchmarking until both are corrected.
 - Energy consumption is estimated from power telemetry rather than directly measured.
 - GPU compute capacity is represented using a simplified capacity parameter.
-- The current worker execution path simulates task duration rather than performing representative real CPU/GPU workloads.
-- Model-based scheduling, persistent telemetry storage, and production monitoring remain future integrations.
+- No worker runs GPU code. Real workers execute every task as CPU computation, and simulated workers wait for the estimated duration.
+- Tasks are dispatched one at a time, and deferred tasks are lost when the controller restarts.
+- Communication is unencrypted and worker registration is unauthenticated.
 
 These limitations will be addressed through calibration, real-worker execution, benchmarking, and integration of the remaining components.
 

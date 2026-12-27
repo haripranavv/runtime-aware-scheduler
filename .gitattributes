@@ -1,0 +1,3 @@
+# SQLx checksums the raw bytes of each migration, so every checkout must use the
+# same line endings or an existing database rejects the migration as modified.
+migrations/*.sql text eol=lf

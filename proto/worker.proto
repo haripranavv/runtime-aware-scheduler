@@ -19,11 +19,35 @@ message RegisterWorkerRequest {
   double max_power_watts = 6;
   double memory_bandwidth_gbps = 7;
   uint32 gpu_compute_units = 8;
+
+  // Phase 1 additions: network identity advertised by the worker itself.
+  string advertised_host = 9;
+  uint32 grpc_port = 10;
+  uint32 metrics_port = 11;
+
+  // Phase 1 additions: remaining NodeProfile fields, so the controller never
+  // has to fabricate hardware characteristics for a registered worker.
+  uint64 gpu_memory_mb = 12;
+  double idle_power_watts = 13;
+  double base_latency_ms = 14;
+  double base_bandwidth_mbps = 15;
+
+  // Phase 1 additions: provenance of the profile values above, and agent build.
+  ProfileProvenance provenance = 16;
+  string agent_version = 17;
 }
 
 message RegisterWorkerResponse {
   bool accepted = 1;
   string message = 2;
+
+  // Phase 1 additions: session identity and lease parameters issued by the master.
+  string session_token = 3;
+  uint32 lease_seconds = 4;
+  uint32 heartbeat_interval_seconds = 5;
+  // Peer address the master actually observed, so the worker can detect and log
+  // an advertised-vs-observed mismatch (AP isolation, unexpected NAT hop).
+  string observed_host = 6;
 }
 
 message TelemetryRequest {
@@ -37,6 +61,10 @@ message TelemetryRequest {
   double estimated_power_watts = 8;
   bool available = 9;
   double memory_bandwidth_utilization = 10;
+
+  // Phase 1 addition: master-issued session token. ControlPlaneService.PushTelemetry
+  // accepts a sample only when this matches the worker's live registration.
+  string session_token = 11;
 }
 
 message TelemetryResponse {
@@ -84,4 +112,59 @@ message TelemetrySnapshot {
   uint32 queue_length = 8;
   double estimated_power_watts = 9;
   double memory_bandwidth_utilization = 10;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: master-side control plane.
+//
+// WorkerService (above) is served by workers and called by the master.
+// ControlPlaneService (below) is served by the MASTER and called by workers.
+// ---------------------------------------------------------------------------
+
+// Distinguishes how a reported hardware value was obtained. Estimates must never
+// be presented as measurements.
+enum ValueSource {
+  VALUE_SOURCE_UNSPECIFIED = 0;
+  // Read from the operating system or hardware at runtime.
+  VALUE_SOURCE_MEASURED = 1;
+  // Model default or derived assumption; not measured on this machine.
+  VALUE_SOURCE_ESTIMATED = 2;
+  // Supplied by the operator via configuration/environment.
+  VALUE_SOURCE_CONFIGURED = 3;
+}
+
+// Grouped provenance covering the twelve NodeProfile values.
+message ProfileProvenance {
+  ValueSource cpu_cores = 1;
+  ValueSource memory_mb = 2;
+  ValueSource memory_bandwidth_gbps = 3;
+  // Covers idle_power_watts and max_power_watts.
+  ValueSource power_watts = 4;
+  // Covers gpu_memory_mb and gpu_compute_units.
+  ValueSource gpu = 5;
+  // Covers base_latency_ms and base_bandwidth_mbps.
+  ValueSource network_baseline = 6;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  string session_token = 2;
+  bool available = 3;
+  uint32 active_tasks = 4;
+  int64 sent_unix_ms = 5;
+}
+
+message HeartbeatAck {
+  bool accepted = 1;
+  uint32 lease_seconds = 2;
+  // Set when the master does not recognise this worker (for example after a
+  // master restart); the worker should re-register immediately.
+  bool reregister = 3;
+  int64 server_unix_ms = 4;
+}
+
+service ControlPlaneService {
+  rpc RegisterWorker (RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  rpc Heartbeat (HeartbeatRequest) returns (HeartbeatAck);
+  rpc PushTelemetry (TelemetryRequest) returns (TelemetryResponse);
 }

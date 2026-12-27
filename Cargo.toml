@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 
 members = [
@@ -12,10 +12,15 @@ anyhow = "1"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "net", "io-util"] }
 tonic = { version = "0.14.11", features = ["transport"] }
 tonic-prost = "0.14.11"
 tonic-prost-build = "0.14.11"
 protoc-bin-vendored = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+prometheus = "0.14"
+sqlx = { version = "0.8.6", features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid", "migrate"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"

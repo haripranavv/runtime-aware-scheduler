@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "worker-agent"
 version = "0.1.0"
 edition = "2024"
@@ -13,6 +13,7 @@ prost.workspace = true
 serde.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+prometheus.workspace = true
 
 [build-dependencies]
 tonic-prost-build.workspace = true
