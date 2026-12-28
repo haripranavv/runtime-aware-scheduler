@@ -2,10 +2,17 @@ pub mod worker {
     tonic::include_proto!("runtime.worker.v1");
 }
 
+mod active_tasks;
+mod job_client;
+mod job_owner;
 mod master_client;
 mod metrics;
+mod partition;
 mod real_executor;
 mod simulator;
+#[cfg(test)]
+mod stub_master;
+mod subtask_executor;
 mod windows_telemetry;
 
 use std::{
@@ -15,16 +22,21 @@ use std::{
     time::Duration,
 };
 
+use active_tasks::ActiveTaskGuard;
+use job_client::{MasterLink, SessionHandle};
+use job_owner::{JobOutcome, JobOwner, JobSpec, PartSource};
 use master_client::{
-    AGENT_VERSION, MasterSessionConfig, WorkerRuntimeSnapshot, detect_advertised_host,
-    run_master_session,
+    AGENT_VERSION, MasterSessionConfig, WorkerRuntimeSnapshot, connect_channel,
+    detect_advertised_host, run_master_session,
 };
 use metrics::WorkerMetrics;
 use real_executor::execute_real_workload;
+use scheduler_core::offload::MAX_JOB_RECORDS;
 use scheduler_core::{
     NodeProfile, NodeTelemetry, TaskKind, WorkerKind, Workload, scheduler::estimate_execution_time,
 };
 use simulator::SimulatedWorker;
+use subtask_executor::SubtaskExecutor;
 use windows_telemetry::{
     WindowsTelemetryCollector, total_physical_memory_mb, total_physical_memory_mb_measured,
 };
@@ -35,9 +47,9 @@ use tonic::{Request, Response, Status};
 use worker::worker_service_server::{WorkerService, WorkerServiceServer};
 
 use worker::{
-    ProfileProvenance, RegisterWorkerRequest, RegisterWorkerResponse, TaskRequest, TaskResponse,
-    TelemetryRequest, TelemetryResponse, TelemetrySnapshot, ValueSource, WorkerStatusRequest,
-    WorkerStatusResponse,
+    AssignmentAck, JobKind, ProfileProvenance, RegisterWorkerRequest, RegisterWorkerResponse,
+    SubtaskAssignment, TaskRequest, TaskResponse, TelemetryRequest, TelemetryResponse,
+    TelemetrySnapshot, ValueSource, WorkerStatusRequest, WorkerStatusResponse,
 };
 
 /// Opt-in for the legacy `WorkerService.ReportTelemetry` RPC.
@@ -88,11 +100,23 @@ struct WorkerState {
     active_tasks: u32,
 }
 
+impl WorkerState {
+    fn publish_metrics(&self) {
+        self.metrics.update_telemetry(
+            self.profile.worker_kind,
+            &self.latest_telemetry,
+            self.active_tasks,
+        );
+    }
+}
+
 #[derive(Clone)]
-struct WorkerGrpcService {
-    state: Arc<Mutex<WorkerState>>,
+pub(crate) struct WorkerGrpcService {
+    pub(crate) state: Arc<Mutex<WorkerState>>,
     /// Whether the legacy inbound telemetry RPC is permitted. Off by default.
     allow_legacy_telemetry_rpc: bool,
+    /// Absent when no master is configured; there is then nobody to work for.
+    subtasks: Option<SubtaskExecutor>,
 }
 
 #[tonic::async_trait]
@@ -187,6 +211,7 @@ impl WorkerService for WorkerGrpcService {
             estimated_power_watts,
             simulated_duration_ms,
             metrics,
+            active_task,
         ) = {
             let mut state = self.state.lock().unwrap();
 
@@ -233,9 +258,7 @@ impl WorkerService for WorkerGrpcService {
             let worker_id = state.profile.worker_id.clone();
             let metrics = Arc::clone(&state.metrics);
 
-            state.active_tasks += 1;
-            let active_tasks = state.active_tasks;
-            metrics.update_telemetry(worker_kind, &state.latest_telemetry, active_tasks);
+            let active_task = ActiveTaskGuard::acquire(&self.state, &mut state);
 
             (
                 worker_id,
@@ -244,6 +267,7 @@ impl WorkerService for WorkerGrpcService {
                 estimated_power_watts,
                 simulated_duration_ms,
                 metrics,
+                active_task,
             )
         };
 
@@ -254,38 +278,34 @@ impl WorkerService for WorkerGrpcService {
                     (simulated_duration_ms / 1000.0).max(0.001),
                 ))
                 .await;
+                drop(active_task);
                 (
                     simulated_duration_ms,
                     "Task executed successfully [SIMULATED]".to_string(),
                 )
             }
             WorkerKind::Real => {
-                let result =
-                    match tokio::task::spawn_blocking(move || execute_real_workload(&workload))
-                        .await
-                    {
-                        Ok(res) => res,
-                        Err(e) => {
-                            let mut state = self.state.lock().unwrap();
-                            state.active_tasks = state.active_tasks.saturating_sub(1);
-                            metrics.record_execution(
-                                &worker_id,
-                                worker_kind,
-                                task_kind,
-                                0.0,
-                                0.0,
-                                false,
-                            );
-                            metrics.update_telemetry(
-                                worker_kind,
-                                &state.latest_telemetry,
-                                state.active_tasks,
-                            );
-                            return Err(Status::internal(format!(
-                                "Real worker task join error: {e}"
-                            )));
-                        }
-                    };
+                let result = match tokio::task::spawn_blocking(move || {
+                    let _active_task = active_task;
+                    execute_real_workload(&workload)
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(e) => {
+                        metrics.record_execution(
+                            &worker_id,
+                            worker_kind,
+                            task_kind,
+                            0.0,
+                            0.0,
+                            false,
+                        );
+                        return Err(Status::internal(format!(
+                            "Real worker task join error: {e}"
+                        )));
+                    }
+                };
 
                 (
                     result.execution_time_ms,
@@ -310,7 +330,6 @@ impl WorkerService for WorkerGrpcService {
         {
             let mut state = self.state.lock().unwrap();
 
-            state.active_tasks = state.active_tasks.saturating_sub(1);
             let available = state.available;
             let active_tasks = state.active_tasks;
 
@@ -326,6 +345,17 @@ impl WorkerService for WorkerGrpcService {
             estimated_energy_joules,
             message,
         }))
+    }
+
+    async fn assign_subtask(
+        &self,
+        request: Request<SubtaskAssignment>,
+    ) -> Result<Response<AssignmentAck>, Status> {
+        let executor = self
+            .subtasks
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("this worker has no master"))?;
+        Ok(Response::new(executor.assign(request.into_inner())?))
     }
 
     async fn get_worker_status(
@@ -379,6 +409,119 @@ impl WorkerService for WorkerGrpcService {
             estimated_power_watts: t.estimated_power_watts,
         }))
     }
+}
+
+/// A demonstration job for this worker to own, from the environment.
+///
+/// `JOB_KIND` selects it; without it the worker owns no job.
+struct JobRequest {
+    spec: JobSpec,
+    start_delay: Duration,
+    compare_with_local: bool,
+}
+
+fn job_request_from_env() -> Result<Option<JobRequest>, String> {
+    fn number<T: std::str::FromStr>(key: &str, default: T) -> Result<T, String> {
+        match env::var(key) {
+            Ok(raw) => raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("{key}='{raw}' is not a valid number")),
+            Err(_) => Ok(default),
+        }
+    }
+
+    let Ok(kind) = env::var("JOB_KIND") else {
+        return Ok(None);
+    };
+    let kind = match kind.trim().to_ascii_lowercase().as_str() {
+        "" => return Ok(None),
+        "iterated_hash" => JobKind::IteratedHash,
+        "hash_chain" => JobKind::HashChain,
+        other => {
+            return Err(format!(
+                "Invalid JOB_KIND '{other}'. Expected 'iterated_hash' or 'hash_chain'."
+            ));
+        }
+    };
+    let records: u64 = number("JOB_RECORDS", 20_000)?;
+    let rounds: u32 = number("JOB_ROUNDS", 200_000)?;
+    if !(1..=MAX_JOB_RECORDS).contains(&records) || rounds == 0 {
+        return Err(format!(
+            "JOB_RECORDS must be 1 to {MAX_JOB_RECORDS} and JOB_ROUNDS at least 1"
+        ));
+    }
+    Ok(Some(JobRequest {
+        spec: JobSpec::sample(kind, records, rounds),
+        start_delay: Duration::from_secs(number("JOB_START_DELAY_SECONDS", 5)?),
+        compare_with_local: env::var("JOB_COMPARE_LOCAL")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true")),
+    }))
+}
+
+/// Run the requested job and print where each part was computed.
+async fn run_requested_job(owner: JobOwner, request: JobRequest) {
+    tokio::time::sleep(request.start_delay).await;
+    let reference = request.spec.clone();
+
+    let outcome = match owner.run(request.spec).await {
+        Ok(outcome) => outcome,
+        Err(error) => return eprintln!("[JOB] FAILED: {error}"),
+    };
+    print_job_outcome(&outcome);
+
+    if request.compare_with_local {
+        // On this otherwise idle worker, one thread, like every part above.
+        let started = std::time::Instant::now();
+        let local = tokio::task::spawn_blocking(move || {
+            partition::execute(reference.kind, reference.rounds, &reference.input)
+        })
+        .await;
+        let local_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[JOB] {} comparison: {} local-only run took {local_ms:.0} ms (measured), speedup {:.2}x",
+            outcome.job_id,
+            if matches!(&local, Ok(Ok(result)) if *result == outcome.result) {
+                "RESULT IDENTICAL,"
+            } else {
+                "RESULT DIFFERS,"
+            },
+            local_ms / (outcome.elapsed.as_secs_f64() * 1000.0)
+        );
+    }
+}
+
+fn print_job_outcome(outcome: &JobOutcome) {
+    let id = &outcome.job_id;
+    for (index, source) in &outcome.parts {
+        match source {
+            PartSource::Remote {
+                worker_id,
+                execution_time_ms,
+                estimated_energy_joules,
+            } => println!(
+                "[JOB] {id} part {index}: executed by {worker_id} in {execution_time_ms:.0} ms \
+                 (measured), {estimated_energy_joules:.1} J (estimated, not measured)"
+            ),
+            PartSource::Recovered(reason) => {
+                println!("[JOB] {id} part {index}: recovered by origin: {reason}");
+            }
+        }
+    }
+    let checksum: String = scheduler_core::offload::payload_sha256(&outcome.result)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let estimate = outcome.plan.as_ref().map_or(0.0, |p| p.estimated_local_ms);
+    println!(
+        "[JOB] {id} COMPLETED in {:.0} ms (estimated local-only: {estimate:.0} ms), {}, sha256={checksum}",
+        outcome.elapsed.as_secs_f64() * 1000.0,
+        if outcome.confirmed_by_master {
+            "confirmed by master"
+        } else {
+            "NOT confirmed by master"
+        }
+    );
 }
 
 #[tokio::main]
@@ -524,6 +667,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let profile_for_master = profile.clone();
+    let job_request = job_request_from_env()?;
+    if job_request.is_some() && worker_kind != WorkerKind::Real {
+        return Err(
+            "JOB_KIND requires WORKER_KIND=real; a simulated worker executes nothing".into(),
+        );
+    }
 
     let state = Arc::new(Mutex::new(WorkerState {
         profile,
@@ -569,6 +718,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty());
 
+    let session = SessionHandle::default();
+    let mut subtasks = None;
+
     match &master_addr {
         Some(addr) => {
             let detected = advertise_host
@@ -590,7 +742,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 grpc_port: port,
                 metrics_port,
                 provenance,
+                session: session.clone(),
             };
+
+            let link = MasterLink {
+                worker_id: worker_id.clone(),
+                session,
+                channel: connect_channel(addr)?,
+            };
+            subtasks = Some(SubtaskExecutor::new(Arc::clone(&state), link.clone()));
+            if let Some(request) = job_request {
+                let owner = JobOwner::new(Arc::clone(&state), link);
+                tokio::spawn(run_requested_job(owner, request));
+            }
 
             let snapshot_state = Arc::clone(&state);
             tokio::spawn(run_master_session(session_config, move || {
@@ -604,9 +768,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }));
         }
-        None => println!(
-            "MASTER_ADDR is not set; serving WorkerService without registering with a master."
-        ),
+        None => {
+            println!(
+                "MASTER_ADDR is not set; serving WorkerService without registering with a master."
+            );
+            if job_request.is_some() {
+                eprintln!("WARNING: JOB_KIND is ignored because MASTER_ADDR is not set.");
+            }
+        }
     }
 
     let allow_legacy_telemetry_rpc = env::var(ALLOW_LEGACY_TELEMETRY_RPC_ENV)
@@ -624,6 +793,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = WorkerGrpcService {
         state,
         allow_legacy_telemetry_rpc,
+        subtasks,
     };
 
     let address: SocketAddr = format!("{bind_host}:{port}").parse()?;
@@ -662,7 +832,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn test_profile(id: &str, kind: WorkerKind) -> NodeProfile {
@@ -682,7 +852,7 @@ mod tests {
         }
     }
 
-    fn build_service(kind: WorkerKind) -> WorkerGrpcService {
+    pub(crate) fn build_service(kind: WorkerKind) -> WorkerGrpcService {
         build_service_with_legacy_rpc(kind, false)
     }
 
@@ -712,6 +882,7 @@ mod tests {
                 active_tasks: 0,
             })),
             allow_legacy_telemetry_rpc,
+            subtasks: None,
         }
     }
 
@@ -825,6 +996,45 @@ mod tests {
         assert!(resp.execution_time_ms > 0.0);
         assert!(resp.estimated_energy_joules > 0.0);
         assert!(resp.message.contains("[REAL]"));
+    }
+
+    async fn wait_for_active_tasks(svc: &WorkerGrpcService, expected: u32) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while svc.state.lock().unwrap().active_tasks != expected {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("active_tasks never became {expected}"));
+    }
+
+    /// Dropping the future is what tonic does when the caller disconnects.
+    #[tokio::test]
+    async fn cancelled_execution_does_not_leak_active_tasks() {
+        for kind in [WorkerKind::Simulated, WorkerKind::Real] {
+            let svc = build_service(kind);
+            let running = {
+                let svc = svc.clone();
+                tokio::spawn(async move {
+                    svc.execute_task(Request::new(TaskRequest {
+                        task_id: "cancelled".into(),
+                        task_type: "CpuBound".into(),
+                        workload_size: 40_000_000,
+                        memory_required_mb: 256,
+                        requires_gpu: false,
+                        memory_traffic_bytes: 0,
+                        input_size_bytes: 0,
+                    }))
+                    .await
+                })
+            };
+            wait_for_active_tasks(&svc, 1).await;
+
+            running.abort();
+            assert!(running.await.unwrap_err().is_cancelled());
+
+            wait_for_active_tasks(&svc, 0).await;
+        }
     }
 
     #[tokio::test]

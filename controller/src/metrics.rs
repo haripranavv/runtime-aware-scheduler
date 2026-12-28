@@ -62,6 +62,15 @@ pub struct ControllerMetrics {
     deferred_tasks_resumed_total: CounterVec,
     deferred_tasks_pending: IntGaugeVec,
     tasks_rejected_total: CounterVec,
+
+    // Phase 2: distributed offloading.
+    jobs_planned_total: CounterVec,
+    jobs_finished_total: CounterVec,
+    jobs_active: IntGauge,
+    subtask_assignments_total: CounterVec,
+    subtask_attempt_failures_total: CounterVec,
+    subtask_results_total: CounterVec,
+    job_calls_refused_total: CounterVec,
 }
 
 impl ControllerMetrics {
@@ -236,6 +245,60 @@ impl ControllerMetrics {
             &["task_kind"],
         )?;
 
+        let jobs_planned_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_jobs_planned_total",
+                "Total jobs submitted by origin workers, by offloading decision and reason",
+            ),
+            &["decision", "reason"],
+        )?;
+        let jobs_finished_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_jobs_finished_total",
+                "Total jobs that ended, as completed or failed",
+            ),
+            &["status"],
+        )?;
+        let jobs_active = IntGauge::with_opts(Opts::new(
+            "scheduler_controller_jobs_active",
+            "Jobs that have not completed or failed yet",
+        ))?;
+        let subtask_assignments_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_subtask_assignments_total",
+                "Total subtask attempts assigned to each worker",
+            ),
+            &["worker_id"],
+        )?;
+        let subtask_attempt_failures_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_subtask_attempt_failures_total",
+                "Total subtask attempts that ended without an accepted result",
+            ),
+            &["worker_id", "reason"],
+        )?;
+        let subtask_results_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_subtask_results_total",
+                "Total subtask results delivered to the master, by verification result",
+            ),
+            &["worker_id", "result"],
+        )?;
+        let job_calls_refused_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_job_calls_refused_total",
+                "Total JobService calls refused because the caller could not be authenticated",
+            ),
+            &["reason"],
+        )?;
+
+        registry.register(Box::new(jobs_planned_total.clone()))?;
+        registry.register(Box::new(jobs_finished_total.clone()))?;
+        registry.register(Box::new(jobs_active.clone()))?;
+        registry.register(Box::new(subtask_assignments_total.clone()))?;
+        registry.register(Box::new(subtask_attempt_failures_total.clone()))?;
+        registry.register(Box::new(subtask_results_total.clone()))?;
+        registry.register(Box::new(job_calls_refused_total.clone()))?;
         registry.register(Box::new(tasks_received_total.clone()))?;
         registry.register(Box::new(tasks_completed_total.clone()))?;
         registry.register(Box::new(scheduling_decisions_total.clone()))?;
@@ -285,7 +348,54 @@ impl ControllerMetrics {
             deferred_tasks_resumed_total,
             deferred_tasks_pending,
             tasks_rejected_total,
+            jobs_planned_total,
+            jobs_finished_total,
+            jobs_active,
+            subtask_assignments_total,
+            subtask_attempt_failures_total,
+            subtask_results_total,
+            job_calls_refused_total,
         })
+    }
+
+    pub fn record_job_planned(&self, offloaded: bool, reason: &str) {
+        let decision = if offloaded { "offload" } else { "local" };
+        self.jobs_planned_total
+            .with_label_values(&[decision, reason])
+            .inc();
+    }
+
+    pub fn record_job_finished(&self, success: bool) {
+        let status = if success { "completed" } else { "failed" };
+        self.jobs_finished_total.with_label_values(&[status]).inc();
+    }
+
+    pub fn set_active_jobs(&self, active: usize) {
+        self.jobs_active.set(active as i64);
+    }
+
+    pub fn record_subtask_assigned(&self, worker_id: &str) {
+        self.subtask_assignments_total
+            .with_label_values(&[worker_id])
+            .inc();
+    }
+
+    pub fn record_subtask_attempt_failed(&self, worker_id: &str, reason: &str) {
+        self.subtask_attempt_failures_total
+            .with_label_values(&[worker_id, reason])
+            .inc();
+    }
+
+    pub fn record_subtask_result(&self, worker_id: &str, result: &str) {
+        self.subtask_results_total
+            .with_label_values(&[worker_id, result])
+            .inc();
+    }
+
+    pub fn record_job_call_refused(&self, reason: &str) {
+        self.job_calls_refused_total
+            .with_label_values(&[reason])
+            .inc();
     }
 
     pub fn record_task_deferred(&self, task_kind: TaskKind, reason: &str) {

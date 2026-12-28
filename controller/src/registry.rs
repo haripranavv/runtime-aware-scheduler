@@ -197,6 +197,9 @@ pub enum AuthRejection {
     UnknownWorker,
     /// The worker is registered but presented a token that is not its live one.
     InvalidToken,
+    /// The token is live but the call arrived from another address than the one
+    /// the worker registered from.
+    AddressChanged,
     /// Payload did not pass validation (telemetry only).
     InvalidPayload,
 }
@@ -206,6 +209,7 @@ impl AuthRejection {
         match self {
             Self::UnknownWorker => "unknown_worker",
             Self::InvalidToken => "invalid_token",
+            Self::AddressChanged => "address_changed",
             Self::InvalidPayload => "invalid_payload",
         }
     }
@@ -417,6 +421,28 @@ impl WorkerRegistry {
         }
 
         Ok(())
+    }
+
+    /// Identify the caller of an RPC that does not itself renew the lease.
+    ///
+    /// Changes nothing: a session that moved is refused here and is ended by the
+    /// worker's next heartbeat.
+    pub async fn authenticate(
+        &self,
+        worker_id: &str,
+        session_token: &str,
+        source: Option<IpAddr>,
+    ) -> Result<RegisteredWorker, AuthRejection> {
+        let workers = self.workers.read().await;
+        let worker = workers.get(worker_id).ok_or(AuthRejection::UnknownWorker)?;
+        verify_token(worker.session_token, session_token)?;
+
+        if let (Some(registered), Some(current)) = (worker.observed_source, source)
+            && registered != current.to_canonical()
+        {
+            return Err(AuthRejection::AddressChanged);
+        }
+        Ok(worker.clone())
     }
 
     /// Workers eligible to receive work at `now`.
@@ -817,6 +843,45 @@ mod tests {
             Err(AuthRejection::InvalidToken),
             "the old token must not revive the session"
         );
+    }
+
+    #[tokio::test]
+    async fn authenticate_checks_identity_token_and_address_without_side_effects() {
+        let home: IpAddr = "192.168.1.21".parse().unwrap();
+        let elsewhere: IpAddr = "192.168.1.57".parse().unwrap();
+        let registry = WorkerRegistry::new(15, 5);
+        let now = Utc::now();
+        let token = registry
+            .register(
+                profile("w1"),
+                endpoint("192.168.1.21"),
+                ProfileProvenance::default(),
+                "test".into(),
+                Some(home),
+                now,
+            )
+            .await
+            .session_token
+            .to_string();
+
+        let rejection = |id: &'static str, token: String, source| {
+            let registry = &registry;
+            async move { registry.authenticate(id, &token, source).await.err() }
+        };
+        assert_eq!(rejection("w1", token.clone(), Some(home)).await, None);
+        assert_eq!(
+            rejection("w2", token.clone(), Some(home)).await,
+            Some(AuthRejection::UnknownWorker)
+        );
+        assert_eq!(
+            rejection("w1", Uuid::new_v4().to_string(), Some(home)).await,
+            Some(AuthRejection::InvalidToken)
+        );
+        assert_eq!(
+            rejection("w1", token.clone(), Some(elsewhere)).await,
+            Some(AuthRejection::AddressChanged)
+        );
+        assert_eq!(registry.schedulable(now).await.len(), 1);
     }
 
     #[test]

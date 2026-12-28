@@ -1,3 +1,4 @@
+pub mod offload;
 pub mod scheduler;
 
 use serde::{Deserialize, Serialize};

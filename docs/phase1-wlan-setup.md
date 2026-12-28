@@ -26,7 +26,8 @@ ranks workers on the reply. That call carries no token, and the reply is checked
 only for a matching worker ID and valid ranges. A push stores its sample and
 updates whether the worker is available, nothing more. The workers' own gRPC
 ports are unauthenticated too, so any host that can reach one can read telemetry
-or submit tasks to it directly.
+or submit tasks to it directly. Subtasks of offloaded jobs are the exception: a
+worker accepts them only with its current session token.
 
 Consequently:
 
@@ -175,6 +176,9 @@ Also confirm both laptops share a subnet — a router with separate 2.4 GHz and
 | `TASK_RETRY_INTERVAL_SECONDS` | `5` | Longest wait before deferred tasks are retried; a worker joining or returning triggers a retry sooner |
 | `DATABASE_URL` | unset | PostgreSQL; persistence is skipped when unset |
 | `SCHEDULER_MODEL_PATH` | `models/artifacts/scheduler_mlp.onnx` | ONNX model |
+
+Variables for offloaded jobs are listed in
+[the offloading documentation](phase2-offloading.md#configuration).
 
 **Worker:**
 

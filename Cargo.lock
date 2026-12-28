@@ -1773,6 +1773,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -2978,6 +2979,7 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

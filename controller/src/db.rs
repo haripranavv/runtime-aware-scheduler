@@ -82,6 +82,7 @@ impl PersistenceEvent {
     }
 }
 
+#[derive(Clone)]
 pub struct PersistenceClient {
     sender: Option<mpsc::Sender<PersistenceEvent>>,
     metrics: Arc<ControllerMetrics>,

@@ -65,6 +65,16 @@ The prototype follows a centralized controller-worker architecture.
 
 The architecture is intended to support both simulated heterogeneous workers and real execution workers through a common worker communication interface.
 
+Since Phase 2, a worker can also own a job and have parts of it computed by other workers. The controller (the master) coordinates this without owning the job:
+
+```text
+  Original worker  --- job, inputs --->   Master   --- subtasks --->  Remote workers
+  owns, splits and                        decides, assigns,           execute and
+  aggregates       <----- results ------  verifies  <--- results ---  return results
+```
+
+See [the offloading documentation](docs/phase2-offloading.md).
+
 ## Technology Stack
 
 | Component | Technology |
@@ -148,6 +158,8 @@ The controller also serves a control-plane service that workers call to:
 - Send heartbeats that keep their scheduling lease valid.
 - Push runtime telemetry.
 
+A separate job service on the same port handles offloaded jobs.
+
 A worker whose lease lapses is withdrawn from scheduling. A worker whose network address changes must register again and receives a new session token.
 
 Traffic is plaintext and registration is unauthenticated, so run the system only on a trusted private network. See [the wireless LAN setup guide](docs/phase1-wlan-setup.md).
@@ -179,7 +191,18 @@ A PyTorch model trained on synthetic data is exported to ONNX and used by the co
 
 A task that no current worker can run is deferred and retried when a suitable worker becomes available, without holding up other tasks. Deferred tasks are kept in memory only and are lost when the controller restarts.
 
-### 9. Persistence and Monitoring
+### 9. Distributed Task Offloading
+
+A real worker can own a job, keep part of it and have the rest computed by other real workers:
+
+- The master compares the best split with local execution, including transfer, latency and coordination costs, and keeps the job local if offloading does not pay off.
+- Remote workers are chosen by the existing scheduler with its existing objectives and weights.
+- Failed, timed-out or disconnected workers are replaced. What nobody else delivers, the original worker computes itself.
+- The job completes only when every part is accounted for, and each result is counted once.
+
+One deterministic, independently partitionable workload is supported. Arbitrary applications cannot be partitioned. Simulated workers compute nothing and take no part. This has been tested between processes on one machine, not yet across laptops. See [the offloading documentation](docs/phase2-offloading.md) for the protocol, failure handling and a demo.
+
+### 10. Persistence and Monitoring
 
 - With `DATABASE_URL` set, the controller records scheduling decisions, worker estimates, telemetry snapshots, and executions in PostgreSQL. Without it, scheduling continues and nothing is recorded.
 - The controller and workers expose Prometheus metrics, by default on port 9090 and on the worker's port plus 1000.
@@ -195,7 +218,11 @@ runtime-aware-scheduler/
 │   │   ├── channel_pool.rs
 │   │   ├── control_plane.rs
 │   │   ├── db.rs
+│   │   ├── job_service.rs
+│   │   ├── jobs.rs
 │   │   ├── metrics.rs
+│   │   ├── offload.rs
+│   │   ├── offload_tests.rs
 │   │   ├── predictor.rs
 │   │   ├── registry.rs
 │   │   └── task_loop.rs
@@ -205,17 +232,28 @@ runtime-aware-scheduler/
 ├── scheduler-core/
 │   ├── src/
 │   │   ├── lib.rs
+│   │   ├── offload.rs
 │   │   └── scheduler.rs
 │   └── Cargo.toml
 │
 ├── worker-agent/
 │   ├── src/
 │   │   ├── main.rs
+│   │   ├── active_tasks.rs
+│   │   ├── job_client.rs
+│   │   ├── job_owner.rs
+│   │   ├── job_owner_tests.rs
 │   │   ├── master_client.rs
 │   │   ├── metrics.rs
+│   │   ├── partition.rs
 │   │   ├── real_executor.rs
 │   │   ├── simulator.rs
+│   │   ├── stub_master.rs
+│   │   ├── subtask_executor.rs
+│   │   ├── subtask_executor_tests.rs
 │   │   └── windows_telemetry.rs
+│   ├── tests/
+│   │   └── offload_e2e.rs
 │   ├── build.rs
 │   └── Cargo.toml
 │
@@ -235,7 +273,8 @@ runtime-aware-scheduler/
 │   └── requirements.txt
 │
 ├── docs/
-│   └── phase1-wlan-setup.md
+│   ├── phase1-wlan-setup.md
+│   └── phase2-offloading.md
 │
 ├── Cargo.toml
 ├── Cargo.lock
@@ -272,6 +311,8 @@ cargo check --workspace
 cargo test --workspace
 ```
 
+This includes end-to-end tests that start the controller and several workers as separate processes on this machine.
+
 Two further tests need PostgreSQL and are skipped by default. They leave rows behind, so point them at a disposable database:
 
 ```powershell
@@ -281,7 +322,7 @@ cargo test -p controller live_postgres -- --ignored
 
 ### Run the System
 
-See [the wireless LAN setup guide](docs/phase1-wlan-setup.md) for environment variables, firewall rules, and startup commands.
+See [the wireless LAN setup guide](docs/phase1-wlan-setup.md) for environment variables, firewall rules, and startup commands, and [the offloading documentation](docs/phase2-offloading.md#running-a-demo-on-one-machine) for a multi-worker demo on one machine.
 
 ### Format the Code
 
@@ -307,6 +348,7 @@ Checked items are implemented; unchecked items are planned.
 - [x] PostgreSQL persistence.
 - [x] Dynamic worker registration, heartbeats, and address-change handling.
 - [x] Task deferral when no suitable worker is available.
+- [x] Distributed offloading of a partitionable workload (tested on one machine).
 - [ ] Validation across separate machines on a wireless LAN.
 - [ ] Memory-bandwidth unit correction and model retraining.
 - [ ] Docker packaging.
@@ -326,7 +368,8 @@ The framework is intended to support experimental evaluation of scheduling decis
 - Energy consumption is estimated from power telemetry rather than directly measured.
 - GPU compute capacity is represented using a simplified capacity parameter.
 - No worker runs GPU code. Real workers execute every task as CPU computation, and simulated workers wait for the estimated duration.
-- Tasks are dispatched one at a time, and deferred tasks are lost when the controller restarts.
+- The controller's own tasks are dispatched one at a time, and deferred tasks are lost when the controller restarts.
+- Only one built-in workload can be split across workers, and jobs in progress are not resumed after a controller restart. See [all offloading limitations](docs/phase2-offloading.md#known-limitations).
 - Communication is unencrypted and worker registration is unauthenticated.
 
 These limitations will be addressed through calibration, real-worker execution, benchmarking, and integration of the remaining components.

@@ -5,7 +5,10 @@ pub mod worker {
 mod channel_pool;
 mod control_plane;
 mod db;
+mod job_service;
+mod jobs;
 mod metrics;
+mod offload;
 mod predictor;
 mod registry;
 mod task_loop;
@@ -26,10 +29,13 @@ use uuid::Uuid;
 
 use channel_pool::ChannelPool;
 use control_plane::ControlPlaneApi;
+use job_service::JobApi;
+use offload::{OffloadConfig, OffloadCoordinator, SchedulerSetup};
 use registry::{DEFAULT_HEARTBEAT_INTERVAL_SECONDS, DEFAULT_LEASE_SECONDS, WorkerRegistry};
 use task_loop::{DEFAULT_TASK_RETRY_INTERVAL_SECONDS, ModelIdentity, TaskLoop};
 
 use worker::control_plane_service_server::ControlPlaneServiceServer;
+use worker::job_service_server::JobServiceServer;
 
 /// Default listening address for the master control plane.
 ///
@@ -44,6 +50,12 @@ fn env_u32(key: &str, default: u32) -> u32 {
         .and_then(|v| v.parse().ok())
         .filter(|v| *v > 0)
         .unwrap_or(default)
+}
+
+/// Whether the built-in producer of synthetic tasks runs. Turn it off to watch
+/// offloaded jobs without unrelated tasks competing for the workers.
+fn synthetic_tasks_enabled() -> bool {
+    !std::env::var("SYNTHETIC_TASKS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("false"))
 }
 
 /// Seconds between printed registry summaries.
@@ -210,6 +222,27 @@ fn generate_workload(run_id: &str, sequence: u64) -> Workload {
     }
 }
 
+/// Simulated incoming workload producer.
+fn spawn_task_producer(run_id: String, task_tx: mpsc::Sender<Workload>) {
+    tokio::spawn(async move {
+        let mut sequence: u64 = 1;
+
+        loop {
+            let workload = generate_workload(&run_id, sequence);
+
+            println!("\n[PRODUCER] New task arrived: {}", workload.task_id);
+
+            if task_tx.send(workload).await.is_err() {
+                break;
+            }
+
+            sequence += 1;
+
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("RUNTIME-AWARE MULTI-OBJECTIVE SCHEDULER");
@@ -253,6 +286,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let channels = Arc::new(ChannelPool::with_defaults());
 
+    let onnx_predictor = OnnxPredictor::from_env_or_default();
+    let scheduler = SchedulerSetup {
+        model_identity: onnx_predictor.as_ref().map(|p| ModelIdentity {
+            artifact_path: p.model_path().display().to_string(),
+            sha256: p.model_sha256().to_string(),
+        }),
+        predictor: onnx_predictor.map(|p| Arc::new(p) as Arc<dyn ObjectivePredictor>),
+        objectives: SchedulingObjectives {
+            execution_time_weight: 0.8,
+            energy_weight: 0.1,
+            network_weight: 0.1,
+        },
+    };
+    let persistence = PersistenceClient::from_env(Arc::clone(&controller_metrics)).await;
+
+    // Phase 2: jobs owned by workers, offloaded in part to other workers.
+    let coordinator = Arc::new(OffloadCoordinator::new(
+        Arc::clone(&worker_registry),
+        Arc::clone(&channels),
+        Arc::clone(&controller_metrics),
+        persistence.clone(),
+        scheduler.clone(),
+        OffloadConfig::from_env(),
+    ));
+    tokio::spawn(Arc::clone(&coordinator).run_sweeper());
+
     let control_plane_addr: SocketAddr = std::env::var("CONTROL_PLANE_BIND_ADDR")
         .unwrap_or_else(|_| DEFAULT_CONTROL_PLANE_BIND_ADDR.to_string())
         .parse()?;
@@ -263,10 +322,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&controller_metrics),
     );
 
+    let job_api = JobApi::new(
+        Arc::clone(&worker_registry),
+        Arc::clone(&controller_metrics),
+        coordinator,
+    );
+
     tokio::spawn(async move {
         println!("Master control plane listening on {control_plane_addr}");
         if let Err(error) = Server::builder()
             .add_service(ControlPlaneServiceServer::new(control_plane))
+            .add_service(JobServiceServer::new(job_api))
             .serve(control_plane_addr)
             .await
         {
@@ -288,42 +354,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         DEFAULT_TASK_RETRY_INTERVAL_SECONDS,
     )));
 
-    let onnx_predictor = OnnxPredictor::from_env_or_default();
-    let model_identity = onnx_predictor.as_ref().map(|p| ModelIdentity {
-        artifact_path: p.model_path().display().to_string(),
-        sha256: p.model_sha256().to_string(),
-    });
-    let persistence = PersistenceClient::from_env(Arc::clone(&controller_metrics)).await;
-
     let (task_tx, task_rx) = mpsc::channel::<Workload>(32);
 
     let run_id = new_run_id();
     println!("Controller run: {run_id}");
 
-    // Simulated incoming workload producer.
-    tokio::spawn(async move {
-        let mut sequence: u64 = 1;
-
-        loop {
-            let workload = generate_workload(&run_id, sequence);
-
-            println!("\n[PRODUCER] New task arrived: {}", workload.task_id);
-
-            if task_tx.send(workload).await.is_err() {
-                break;
-            }
-
-            sequence += 1;
-
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        }
-    });
-
-    let objectives = SchedulingObjectives {
-        execution_time_weight: 0.8,
-        energy_weight: 0.1,
-        network_weight: 0.1,
-    };
+    // Keeping the sender alive keeps the scheduling loop, and so the master, up.
+    let _task_source = task_tx.clone();
+    if synthetic_tasks_enabled() {
+        spawn_task_producer(run_id, task_tx);
+    } else {
+        println!("Synthetic task producer: disabled");
+    }
 
     // Continuous scheduling loop. Tasks without a suitable worker are deferred.
     let task_loop = TaskLoop::new(
@@ -331,9 +373,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         channels,
         controller_metrics,
         persistence,
-        onnx_predictor.map(|p| Box::new(p) as Box<dyn ObjectivePredictor>),
-        model_identity,
-        objectives,
+        scheduler.predictor,
+        scheduler.model_identity,
+        scheduler.objectives,
         retry_interval,
     );
     task_loop.run(task_rx).await;

@@ -8,6 +8,11 @@ service WorkerService {
   rpc ReportTelemetry (TelemetryRequest) returns (TelemetryResponse);
   rpc ExecuteTask (TaskRequest) returns (TaskResponse);
   rpc GetWorkerStatus (WorkerStatusRequest) returns (WorkerStatusResponse);
+
+  // Phase 2: the master hands this worker one subtask. The call returns once the
+  // worker has accepted or refused it; the result follows separately through
+  // JobService.ReportSubtaskResult.
+  rpc AssignSubtask (SubtaskAssignment) returns (AssignmentAck);
 }
 
 message RegisterWorkerRequest {
@@ -167,4 +172,224 @@ service ControlPlaneService {
   rpc RegisterWorker (RegisterWorkerRequest) returns (RegisterWorkerResponse);
   rpc Heartbeat (HeartbeatRequest) returns (HeartbeatAck);
   rpc PushTelemetry (TelemetryRequest) returns (TelemetryResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: distributed task offloading.
+//
+// JobService is served by the MASTER. The worker that owns a job (the origin)
+// and the workers that execute its subtasks both call it. Every request carries
+// the caller's worker_id and the session token from its registration.
+//
+// The master relays inputs and results and tracks state. It never partitions,
+// executes or aggregates a job: that stays with the origin.
+// ---------------------------------------------------------------------------
+
+service JobService {
+  // Origin -> master: describe a job and receive the decision how to run it.
+  // Repeating the call with the same job_id returns the same plan.
+  rpc SubmitJob (JobDescriptor) returns (JobPlan);
+  // Origin -> master: hand over the input of one planned remote part.
+  rpc SubmitSubtask (SubtaskSubmission) returns (SubtaskSubmissionAck);
+  // Origin -> master: wait for the next finished subtask. An outcome is returned
+  // again until it is acknowledged, so the origin must ignore repeats.
+  rpc CollectOutcome (CollectRequest) returns (CollectResponse);
+  // Origin -> master: report how the whole job ended.
+  rpc ReportJob (JobReport) returns (JobReportAck);
+  // Executing worker -> master: deliver the result of an assignment.
+  rpc ReportSubtaskResult (SubtaskResult) returns (SubtaskResultAck);
+}
+
+enum JobKind {
+  JOB_KIND_UNSPECIFIED = 0;
+  // Hashes every record independently. Can be partitioned.
+  JOB_KIND_ITERATED_HASH = 1;
+  // Each record depends on the previous result. Cannot be partitioned.
+  JOB_KIND_HASH_CHAIN = 2;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  // The origin runs the whole job itself.
+  JOB_STATE_LOCAL_ONLY = 1;
+  // Planned; the master is waiting for subtask inputs.
+  JOB_STATE_AWAITING_SUBTASKS = 2;
+  // All inputs received; at least one subtask is unfinished.
+  JOB_STATE_RUNNING = 3;
+  // Every subtask has ended; the origin still has to aggregate and report.
+  JOB_STATE_AGGREGATING = 4;
+  JOB_STATE_COMPLETED = 5;
+  JOB_STATE_FAILED = 6;
+}
+
+enum SubtaskState {
+  SUBTASK_STATE_UNSPECIFIED = 0;
+  // Planned; input not received.
+  SUBTASK_STATE_PLANNED = 1;
+  // Input held by the master; no worker assigned.
+  SUBTASK_STATE_PENDING = 2;
+  // Sent to a worker that has not confirmed it yet.
+  SUBTASK_STATE_ASSIGNED = 3;
+  SUBTASK_STATE_RUNNING = 4;
+  // A verified result was accepted.
+  SUBTASK_STATE_COMPLETED = 5;
+  // Every permitted attempt failed. The origin must compute this part.
+  SUBTASK_STATE_FAILED = 6;
+  // The origin computed this part itself.
+  SUBTASK_STATE_RECOVERED_BY_ORIGIN = 7;
+}
+
+message JobDescriptor {
+  string worker_id = 1;
+  string session_token = 2;
+  // Chosen by the origin; unique for every job.
+  string job_id = 3;
+  JobKind kind = 4;
+  // Whether the origin can split this job into independent subtasks.
+  bool partitionable = 5;
+  uint64 records = 6;
+  uint32 rounds = 7;
+  // Extrapolated by the origin from a short measured sample of this job.
+  double estimated_local_ms = 8;
+}
+
+message JobPlan {
+  string job_id = 1;
+  // LOCAL_ONLY or AWAITING_SUBTASKS when the plan is first issued.
+  JobState state = 2;
+  // Why the job is offloaded or kept local.
+  string reason = 3;
+  // The origin keeps records [0, local_records) ...
+  uint64 local_records = 4;
+  // ... and submits one subtask per entry, consecutively from there.
+  repeated uint64 remote_records = 5;
+
+  // Estimates behind the decision, not measurements. The offload_* values are
+  // zero when no split could be considered.
+  double estimated_local_ms = 6;
+  double estimated_offload_ms = 7;
+  double estimated_network_ms = 8;
+  double estimated_local_energy_joules = 9;
+  double estimated_offload_energy_joules = 10;
+  double expected_benefit = 11;
+}
+
+message SubtaskSubmission {
+  string worker_id = 1;
+  string session_token = 2;
+  string job_id = 3;
+  string subtask_id = 4;
+  uint32 index = 5;
+  bytes input = 6;
+  bytes input_sha256 = 7;
+}
+
+message SubtaskSubmissionAck {
+  SubtaskState state = 1;
+}
+
+message SubtaskAssignment {
+  // The assigned worker and its own session token, which only the master it
+  // registered with was given.
+  string worker_id = 1;
+  string session_token = 2;
+  // Unique per attempt, so a late result can be told from the current one.
+  string assignment_id = 3;
+  string job_id = 4;
+  string subtask_id = 5;
+  JobKind kind = 6;
+  uint32 rounds = 7;
+  bytes input = 8;
+  bytes input_sha256 = 9;
+}
+
+message AssignmentAck {
+  bool accepted = 1;
+  string message = 2;
+}
+
+message SubtaskResult {
+  string worker_id = 1;
+  string session_token = 2;
+  string assignment_id = 3;
+  string job_id = 4;
+  string subtask_id = 5;
+  bool success = 6;
+  bytes output = 7;
+  bytes output_sha256 = 8;
+  // Measured wall-clock time of the computation.
+  double execution_time_ms = 9;
+  // Derived from estimated power; not a physical measurement.
+  double estimated_energy_joules = 10;
+  // Reason for failure when success is false.
+  string message = 11;
+}
+
+enum ResultDisposition {
+  RESULT_DISPOSITION_UNSPECIFIED = 0;
+  RESULT_DISPOSITION_ACCEPTED = 1;
+  // This assignment's result was accepted before; nothing changed.
+  RESULT_DISPOSITION_DUPLICATE = 2;
+  // The assignment was withdrawn or replaced; the result was discarded.
+  RESULT_DISPOSITION_STALE = 3;
+  // The payload failed verification and counts as a failed attempt.
+  RESULT_DISPOSITION_INVALID = 4;
+}
+
+message SubtaskResultAck {
+  ResultDisposition disposition = 1;
+}
+
+message CollectRequest {
+  string worker_id = 1;
+  string session_token = 2;
+  string job_id = 3;
+  // Subtasks whose outcome the origin has already processed.
+  repeated string acknowledged_subtask_ids = 4;
+  // How long the master may hold the call while nothing is ready.
+  uint32 max_wait_ms = 5;
+}
+
+message CollectResponse {
+  JobState state = 1;
+  // Absent when nothing became ready in time.
+  optional SubtaskOutcome outcome = 2;
+  // Subtasks not acknowledged yet, including the one in this response.
+  uint32 outstanding = 3;
+}
+
+message SubtaskOutcome {
+  string subtask_id = 1;
+  uint32 index = 2;
+  // COMPLETED or FAILED.
+  SubtaskState state = 3;
+  string executed_by = 4;
+  uint32 attempts = 5;
+  bytes output = 6;
+  bytes output_sha256 = 7;
+  double execution_time_ms = 8;
+  double estimated_energy_joules = 9;
+  string message = 10;
+}
+
+message JobReport {
+  string worker_id = 1;
+  string session_token = 2;
+  string job_id = 3;
+  bool success = 4;
+  // SHA-256 of the aggregated result.
+  bytes result_sha256 = 5;
+  // Remote parts the origin had to compute itself.
+  repeated string recovered_subtask_ids = 6;
+  // Measured by the origin from submission to aggregated result.
+  double total_time_ms = 7;
+  string message = 8;
+}
+
+message JobReportAck {
+  // False when the report contradicts what the master tracked, for example when
+  // a subtask is neither completed nor recovered.
+  bool accepted = 1;
+  JobState state = 2;
+  string message = 3;
 }

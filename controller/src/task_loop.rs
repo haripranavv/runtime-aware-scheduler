@@ -29,13 +29,14 @@ use uuid::Uuid;
 use crate::channel_pool::ChannelPool;
 use crate::db::{DecisionRecordEvent, ExecutionCompletedEvent, PersistenceClient};
 use crate::metrics::{ControllerMetrics, task_kind_label};
-use crate::registry::WorkerRegistry;
+use crate::registry::{RegisteredWorker, WorkerRegistry};
 use crate::worker::worker_service_client::WorkerServiceClient;
 use crate::worker::{TaskRequest, TaskResponse, TelemetrySnapshot, WorkerStatusRequest};
 
 pub const DEFAULT_TASK_RETRY_INTERVAL_SECONDS: u32 = 5;
 
 /// Which model artifact produced a prediction, recorded with each decision.
+#[derive(Clone)]
 pub struct ModelIdentity {
     pub artifact_path: String,
     pub sha256: String,
@@ -87,7 +88,7 @@ pub struct TaskLoop {
     channels: Arc<ChannelPool>,
     metrics: Arc<ControllerMetrics>,
     persistence: PersistenceClient,
-    predictor: Option<Box<dyn ObjectivePredictor>>,
+    predictor: Option<Arc<dyn ObjectivePredictor>>,
     model_identity: Option<ModelIdentity>,
     objectives: SchedulingObjectives,
     retry_interval: Duration,
@@ -101,7 +102,7 @@ impl TaskLoop {
         channels: Arc<ChannelPool>,
         metrics: Arc<ControllerMetrics>,
         persistence: PersistenceClient,
-        predictor: Option<Box<dyn ObjectivePredictor>>,
+        predictor: Option<Arc<dyn ObjectivePredictor>>,
         model_identity: Option<ModelIdentity>,
         objectives: SchedulingObjectives,
         retry_interval: Duration,
@@ -276,56 +277,8 @@ impl TaskLoop {
         let mut candidates = Vec::new();
 
         for registered in workers {
-            let worker_id = registered.profile.worker_id.clone();
-            let uri = registered.endpoint.grpc_uri();
-
-            let channel = match self.channels.get(&worker_id, &uri).await {
-                Ok(channel) => channel,
-                Err(error) => {
-                    eprintln!("Could not open channel to {worker_id} at {uri}: {error}");
-                    continue;
-                }
-            };
-
-            match collect_telemetry(channel, &worker_id).await {
-                Ok(t) => {
-                    if t.worker_id != worker_id {
-                        eprintln!(
-                            "Telemetry identity mismatch: dialled {worker_id} at {uri} but it reported {}",
-                            t.worker_id
-                        );
-                        continue;
-                    }
-
-                    let telemetry = NodeTelemetry {
-                        worker_id: t.worker_id,
-                        available: t.available,
-                        cpu_utilization: t.cpu_utilization,
-                        memory_utilization: t.memory_utilization,
-                        memory_bandwidth_utilization: t.memory_bandwidth_utilization,
-                        gpu_utilization: t.gpu_utilization,
-                        network_latency_ms: t.network_latency_ms,
-                        network_bandwidth_mbps: t.network_bandwidth_mbps,
-                        queue_length: t.queue_length,
-                        estimated_power_watts: t.estimated_power_watts,
-                    };
-
-                    // Ranking refuses the whole candidate set if one sample is
-                    // invalid, so a faulty worker is left out here instead.
-                    if let Err(error) = telemetry.validate() {
-                        eprintln!("Ignoring {worker_id}: invalid telemetry: {error}");
-                        continue;
-                    }
-
-                    candidates.push(WorkerCandidate {
-                        profile: registered.profile.clone(),
-                        telemetry,
-                    });
-                    println!("Collected telemetry: {worker_id}");
-                }
-                Err(error) => {
-                    eprintln!("Could not collect {worker_id}: {error}");
-                }
+            if let Some(candidate) = probe_worker(&self.channels, &registered).await {
+                candidates.push(candidate);
             }
         }
 
@@ -497,6 +450,67 @@ impl TaskLoop {
     }
 }
 
+/// Read a worker's current telemetry and pair it with its registered profile.
+///
+/// Returns `None`, after logging why, for a worker that cannot be ranked.
+pub(crate) async fn probe_worker(
+    channels: &ChannelPool,
+    registered: &RegisteredWorker,
+) -> Option<WorkerCandidate> {
+    let worker_id = registered.profile.worker_id.as_str();
+    let uri = registered.endpoint.grpc_uri();
+
+    let channel = match channels.get(worker_id, &uri).await {
+        Ok(channel) => channel,
+        Err(error) => {
+            eprintln!("Could not open channel to {worker_id} at {uri}: {error}");
+            return None;
+        }
+    };
+
+    let t = match collect_telemetry(channel, worker_id).await {
+        Ok(t) => t,
+        Err(error) => {
+            eprintln!("Could not collect {worker_id}: {error}");
+            return None;
+        }
+    };
+
+    if t.worker_id != worker_id {
+        eprintln!(
+            "Telemetry identity mismatch: dialled {worker_id} at {uri} but it reported {}",
+            t.worker_id
+        );
+        return None;
+    }
+
+    let telemetry = NodeTelemetry {
+        worker_id: t.worker_id,
+        available: t.available,
+        cpu_utilization: t.cpu_utilization,
+        memory_utilization: t.memory_utilization,
+        memory_bandwidth_utilization: t.memory_bandwidth_utilization,
+        gpu_utilization: t.gpu_utilization,
+        network_latency_ms: t.network_latency_ms,
+        network_bandwidth_mbps: t.network_bandwidth_mbps,
+        queue_length: t.queue_length,
+        estimated_power_watts: t.estimated_power_watts,
+    };
+
+    // Ranking refuses the whole candidate set if one sample is invalid, so a
+    // faulty worker is left out here instead.
+    if let Err(error) = telemetry.validate() {
+        eprintln!("Ignoring {worker_id}: invalid telemetry: {error}");
+        return None;
+    }
+
+    println!("Collected telemetry: {worker_id}");
+    Some(WorkerCandidate {
+        profile: registered.profile.clone(),
+        telemetry,
+    })
+}
+
 async fn collect_telemetry(channel: Channel, worker_id: &str) -> Result<TelemetrySnapshot, Status> {
     let mut client = WorkerServiceClient::new(channel);
 
@@ -549,8 +563,8 @@ mod tests {
     use crate::registry::{ProfileProvenance, WorkerEndpoint};
     use crate::worker::worker_service_server::{WorkerService, WorkerServiceServer};
     use crate::worker::{
-        RegisterWorkerRequest, RegisterWorkerResponse, TelemetryRequest, TelemetryResponse,
-        WorkerStatusResponse,
+        AssignmentAck, RegisterWorkerRequest, RegisterWorkerResponse, SubtaskAssignment,
+        TelemetryRequest, TelemetryResponse, WorkerStatusResponse,
     };
 
     /// Long enough that only a registry change can explain a prompt retry.
@@ -643,6 +657,13 @@ mod tests {
             &self,
             _: Request<WorkerStatusRequest>,
         ) -> Result<Response<WorkerStatusResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn assign_subtask(
+            &self,
+            _: Request<SubtaskAssignment>,
+        ) -> Result<Response<AssignmentAck>, Status> {
             Err(Status::unimplemented("not used"))
         }
     }

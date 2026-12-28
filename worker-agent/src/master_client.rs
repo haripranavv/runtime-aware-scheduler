@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use scheduler_core::{NodeProfile, NodeTelemetry, WorkerKind};
 use tonic::transport::{Channel, Endpoint};
 
+use crate::job_client::SessionHandle;
 use crate::worker::control_plane_service_client::ControlPlaneServiceClient;
 use crate::worker::{HeartbeatRequest, ProfileProvenance, RegisterWorkerRequest, TelemetryRequest};
 
@@ -38,7 +39,7 @@ pub struct WorkerRuntimeSnapshot {
 }
 
 /// Everything required to describe this worker to the master.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MasterSessionConfig {
     pub master_addr: String,
     pub profile: NodeProfile,
@@ -47,6 +48,8 @@ pub struct MasterSessionConfig {
     pub grpc_port: u16,
     pub metrics_port: u16,
     pub provenance: ProfileProvenance,
+    /// Kept up to date with the token of the current session.
+    pub session: SessionHandle,
 }
 
 pub fn worker_kind_str(kind: WorkerKind) -> &'static str {
@@ -113,7 +116,7 @@ fn jittered(backoff_secs: u64) -> Duration {
     Duration::from_secs(backoff_secs) + Duration::from_millis(jitter_ms)
 }
 
-fn connect_channel(master_addr: &str) -> Result<Channel, String> {
+pub fn connect_channel(master_addr: &str) -> Result<Channel, String> {
     let endpoint = Endpoint::from_shared(master_addr.to_string())
         .map_err(|e| format!("Invalid MASTER_ADDR '{master_addr}': {e}"))?
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
@@ -159,32 +162,60 @@ where
     F: Fn() -> WorkerRuntimeSnapshot + Send + 'static,
 {
     let worker_id = config.profile.worker_id.clone();
-    let mut backoff_secs = INITIAL_BACKOFF_SECS;
+    let mut backoff = Backoff::new();
 
     loop {
-        match attempt_session(&config, &snapshot).await {
-            Ok(SessionEnd::ReregisterRequested) => {
-                println!(
-                    "[MASTER] {worker_id}: master asked for re-registration; registering again now"
-                );
-                backoff_secs = INITIAL_BACKOFF_SECS;
-                continue;
-            }
-            Ok(SessionEnd::ConnectionLost(reason)) => {
-                eprintln!(
-                    "[MASTER] {worker_id}: session ended ({reason}); retrying in {backoff_secs}s"
-                );
-            }
-            Err(reason) => {
-                eprintln!(
-                    "[MASTER] {worker_id}: could not register with {} ({reason}); retrying in {backoff_secs}s",
-                    config.master_addr
-                );
-            }
+        let result = attempt_session(&config, &snapshot).await;
+        config.session.set(None);
+        let delay_secs = backoff.after(&result);
+
+        match result {
+            Ok(SessionEnd::ReregisterRequested) => println!(
+                "[MASTER] {worker_id}: master asked for re-registration; registering again now"
+            ),
+            Ok(SessionEnd::ConnectionLost(reason)) => eprintln!(
+                "[MASTER] {worker_id}: session ended ({reason}); retrying in {}s",
+                delay_secs.unwrap_or(0)
+            ),
+            Err(reason) => eprintln!(
+                "[MASTER] {worker_id}: could not register with {} ({reason}); retrying in {}s",
+                config.master_addr,
+                delay_secs.unwrap_or(0)
+            ),
         }
 
-        tokio::time::sleep(jittered(backoff_secs)).await;
-        backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+        if let Some(secs) = delay_secs {
+            tokio::time::sleep(jittered(secs)).await;
+        }
+    }
+}
+
+/// Capped exponential backoff between registration attempts.
+struct Backoff {
+    next_secs: u64,
+}
+
+impl Backoff {
+    fn new() -> Self {
+        Self {
+            next_secs: INITIAL_BACKOFF_SECS,
+        }
+    }
+
+    /// Seconds to wait after an attempt, or `None` to retry immediately.
+    ///
+    /// An `Ok` means the worker did register, so earlier failures no longer
+    /// count: losing an established session starts again from the initial delay.
+    fn after(&mut self, result: &Result<SessionEnd, String>) -> Option<u64> {
+        if result.is_ok() {
+            self.next_secs = INITIAL_BACKOFF_SECS;
+        }
+        if matches!(result, Ok(SessionEnd::ReregisterRequested)) {
+            return None;
+        }
+        let delay = self.next_secs;
+        self.next_secs = (delay * 2).min(MAX_BACKOFF_SECS);
+        Some(delay)
     }
 }
 
@@ -250,6 +281,7 @@ where
     }
 
     let token = response.session_token;
+    config.session.set(Some(token.clone()));
     let mut ticker = tokio::time::interval(heartbeat_interval);
     ticker.tick().await; // consume the immediate first tick
 
@@ -382,6 +414,22 @@ mod tests {
     }
 
     #[test]
+    fn backoff_restarts_after_a_successful_registration() {
+        let refused = || Err("refused".to_string());
+        let lost = || Ok(SessionEnd::ConnectionLost("heartbeat failed".into()));
+        let mut backoff = Backoff::new();
+
+        let delays: Vec<_> = (0..7).map(|_| backoff.after(&refused())).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30].map(Some));
+
+        // The session that was then established must clear the 30 s delay.
+        assert_eq!(backoff.after(&lost()), Some(1));
+        assert_eq!(backoff.after(&refused()), Some(2));
+        assert_eq!(backoff.after(&Ok(SessionEnd::ReregisterRequested)), None);
+        assert_eq!(backoff.after(&refused()), Some(1));
+    }
+
+    #[test]
     fn registration_request_carries_the_whole_profile_and_provenance() {
         use crate::worker::ValueSource;
 
@@ -414,6 +462,7 @@ mod tests {
                 gpu: ValueSource::Estimated as i32,
                 network_baseline: ValueSource::Estimated as i32,
             },
+            session: SessionHandle::default(),
         };
 
         let request = registration_request(&config, "192.168.1.21".into());
@@ -524,6 +573,7 @@ mod tests {
             base_latency_ms: 2.0,
             base_bandwidth_mbps: 1000.0,
         };
+        let handle = SessionHandle::default();
         let session = tokio::spawn(run_master_session(
             MasterSessionConfig {
                 master_addr,
@@ -532,6 +582,7 @@ mod tests {
                 grpc_port: 50051,
                 metrics_port: 51051,
                 provenance: ProfileProvenance::default(),
+                session: handle.clone(),
             },
             || WorkerRuntimeSnapshot {
                 telemetry: NodeTelemetry {
@@ -559,6 +610,7 @@ mod tests {
         .await
         .expect("the worker should heartbeat again after re-registering");
         session.abort();
+        assert_eq!(handle.current().as_deref(), Some("session-2"));
 
         assert_eq!(*master.tokens.lock().unwrap(), ["session-1", "session-2"]);
         assert_eq!(
