@@ -13,14 +13,16 @@
 //! origins finish them locally, and late results are refused.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use scheduler_core::adaptive::{Replacement, Selection, WorkClass};
+use scheduler_core::baseline;
 use scheduler_core::offload::{
-    Link, MAX_JOB_RECORDS, OffloadDecision, OffloadInput, OffloadPolicy, RECORD_BYTES,
-    RemoteOption, SplitEstimate, decide,
+    Link, MAX_JOB_RECORDS, MAX_RECORDS_PER_SUBTASK, OffloadDecision, OffloadInput, OffloadPolicy,
+    RECORD_BYTES, RemoteOption, SplitEstimate, decide,
 };
 use scheduler_core::scheduler::{
     ObjectivePredictor, RankingOutcome, WorkerCandidate, rank_workers_with_predictor_detailed,
@@ -44,9 +46,9 @@ use crate::registry::{RegisteredWorker, WorkerRegistry};
 use crate::task_loop::{ModelIdentity, PROBE_TIMEOUT, ProbedWorker, is_fresh, probe_worker};
 use crate::worker::worker_service_client::WorkerServiceClient;
 use crate::worker::{
-    CollectRequest, CollectResponse, JobDescriptor, JobKind, JobPlan, JobReport, JobState,
-    ResultDisposition, SubtaskAssignment, SubtaskResult, SubtaskState, SubtaskSubmission,
-    WorkerStatusRequest,
+    AttemptReport, CollectRequest, CollectResponse, JobDescriptor, JobKind, JobPlan, JobReport,
+    JobState, ResultDisposition, SchedulingPolicy, SubtaskAssignment, SubtaskResult, SubtaskState,
+    SubtaskSubmission, WorkerStatusRequest,
 };
 
 /// Rounds of the hash kernel that count as one scheduler workload unit. The
@@ -77,6 +79,8 @@ pub struct OffloadConfig {
     pub subtask_timeout: Duration,
     /// Attempts per subtask, each on a different worker.
     pub max_attempts: u32,
+    /// Whether a job may choose the policy it is scheduled with.
+    pub allow_policy_choice: bool,
 }
 
 impl Default for OffloadConfig {
@@ -85,6 +89,7 @@ impl Default for OffloadConfig {
             policy: OffloadPolicy::default(),
             subtask_timeout: Duration::from_secs(10),
             max_attempts: 3,
+            allow_policy_choice: false,
         }
     }
 }
@@ -118,6 +123,8 @@ impl OffloadConfig {
         if let Some(v) = parsed("SUBTASK_MAX_ATTEMPTS", |v: &u32| *v > 0) {
             config.max_attempts = v;
         }
+        config.allow_policy_choice = std::env::var("ALLOW_BENCHMARK_POLICIES")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
         config
     }
 }
@@ -144,6 +151,8 @@ pub struct OffloadCoordinator {
     choosing: tokio::sync::Mutex<()>,
     /// Signalled when a worker may have a free core again.
     slot_freed: Notify,
+    /// Whose turn it is to begin with, for the round-robin baseline.
+    next_turn: AtomicUsize,
 }
 
 /// A worker that answered, with the round trip its answer took.
@@ -301,6 +310,7 @@ impl OffloadCoordinator {
             adaptive,
             choosing: tokio::sync::Mutex::new(()),
             slot_freed: Notify::new(),
+            next_turn: AtomicUsize::new(0),
         }
     }
 
@@ -313,9 +323,21 @@ impl OffloadCoordinator {
         self.metrics.set_active_jobs(active);
     }
 
+    /// What adapts a job: its own learner, or else the state shared by all.
+    fn learner<'a>(
+        &'a self,
+        own: &'a Option<Arc<AdaptiveScheduler>>,
+    ) -> &'a Arc<AdaptiveScheduler> {
+        own.as_ref().unwrap_or(&self.adaptive)
+    }
+
     /// Read current telemetry from `workers`, all at once. Workers that do not
     /// answer in time are left out.
-    async fn probe(&self, workers: Vec<RegisteredWorker>) -> Vec<Probed> {
+    async fn probe(
+        &self,
+        workers: Vec<RegisteredWorker>,
+        learner: &AdaptiveScheduler,
+    ) -> Vec<Probed> {
         let mut probes = JoinSet::new();
         for registered in workers {
             let channels = Arc::clone(&self.channels);
@@ -339,7 +361,7 @@ impl OffloadCoordinator {
                 joined
             {
                 answered.push(Probed {
-                    link: self.adaptive.observe_link(&candidate.telemetry, rtt_ms),
+                    link: learner.observe_link(&candidate.telemetry, rtt_ms),
                     registered,
                     candidate,
                     sampled_after,
@@ -389,6 +411,7 @@ impl OffloadCoordinator {
     ) -> Result<JobPlan, JobError> {
         let origin_id = origin.profile.worker_id.clone();
         let kind = validate(&descriptor)?;
+        let policy = self.requested_policy(&descriptor)?;
         if origin.profile.worker_kind != WorkerKind::Real {
             return Err(JobError::Invalid(
                 "a simulated worker executes nothing and cannot own a job".into(),
@@ -401,12 +424,19 @@ impl OffloadCoordinator {
             return Ok(plan);
         }
 
-        let (plan, planned_workers, basis) = if descriptor.partitionable {
-            self.plan(origin, &descriptor).await
+        let started = Instant::now();
+        let mut probing = Duration::ZERO;
+        let (mut plan, planned_workers, basis) = if descriptor.partitionable {
+            self.plan_with(policy, origin, &descriptor, &mut probing)
+                .await
         } else {
             let plan = local_plan(&descriptor, "not_partitionable", None);
             (plan, Vec::new(), PlanBasis::default())
         };
+        let planning = started.elapsed();
+        plan.policy = policy.map(|policy| policy as i32);
+        plan.planning_ms = planning.as_secs_f64() * 1000.0;
+        plan.decision_ms = planning.saturating_sub(probing).as_secs_f64() * 1000.0;
         let allocation: Vec<_> = planned_workers
             .iter()
             .zip(&plan.remote_records)
@@ -448,17 +478,162 @@ impl OffloadCoordinator {
         Ok(plan)
     }
 
+    /// The policy a job asks for. Refused rather than ignored if it cannot be
+    /// honoured: a benchmark must not attribute results to the wrong policy.
+    fn requested_policy(
+        &self,
+        descriptor: &JobDescriptor,
+    ) -> Result<Option<SchedulingPolicy>, JobError> {
+        let Some(requested) = descriptor.policy else {
+            return Ok(None);
+        };
+        let invalid = |message: &str| Err(JobError::Invalid(message.into()));
+        if !self.config.allow_policy_choice {
+            return invalid("this master does not let jobs choose a scheduling policy");
+        }
+        match SchedulingPolicy::try_from(requested) {
+            Err(_) | Ok(SchedulingPolicy::Unspecified) => invalid("unknown scheduling policy"),
+            Ok(SchedulingPolicy::Adaptive | SchedulingPolicy::AdaptiveCold)
+                if !self.adaptive.config.enabled =>
+            {
+                invalid("adaptive scheduling is switched off on this master")
+            }
+            Ok(policy) => Ok(Some(policy)),
+        }
+    }
+
+    /// Plan a partitionable job with the policy it asked for, if any. The time
+    /// spent waiting for telemetry is added to `probing`.
+    async fn plan_with(
+        &self,
+        policy: Option<SchedulingPolicy>,
+        origin: RegisteredWorker,
+        descriptor: &JobDescriptor,
+        probing: &mut Duration,
+    ) -> (JobPlan, Vec<String>, PlanBasis) {
+        let separate = |enabled| Some(Arc::new(self.adaptive.separate(enabled)));
+        match policy {
+            None | Some(SchedulingPolicy::Unspecified | SchedulingPolicy::Adaptive) => {
+                self.plan(origin, descriptor, None, probing).await
+            }
+            Some(SchedulingPolicy::AdaptiveCold) => {
+                self.plan(origin, descriptor, separate(true), probing).await
+            }
+            Some(SchedulingPolicy::Static) => {
+                self.plan(origin, descriptor, separate(false), probing)
+                    .await
+            }
+            Some(SchedulingPolicy::LocalOnly) => {
+                let plan = local_plan(descriptor, "local_only_policy", None);
+                (plan, Vec::new(), PlanBasis::default())
+            }
+            Some(baseline @ (SchedulingPolicy::RoundRobin | SchedulingPolicy::LeastLoaded)) => {
+                let learner = self.adaptive.separate(false);
+                self.plan_baseline(baseline, origin, descriptor, learner, probing)
+                    .await
+            }
+        }
+    }
+
+    /// Split a job as a baseline scheduler would. It estimates nothing, so the
+    /// plan carries no expectations that a part could be compared with.
+    async fn plan_baseline(
+        &self,
+        policy: SchedulingPolicy,
+        origin: RegisteredWorker,
+        descriptor: &JobDescriptor,
+        learner: AdaptiveScheduler,
+        probing: &mut Duration,
+    ) -> (JobPlan, Vec<String>, PlanBasis) {
+        let local_plan = |reason| {
+            let plan = local_plan(descriptor, reason, None);
+            (plan, Vec::new(), PlanBasis::default())
+        };
+        let origin_id = origin.profile.worker_id.clone();
+        let mut workers = self
+            .real_workers_except(std::slice::from_ref(&origin_id))
+            .await;
+        workers.sort_by(|a, b| a.profile.worker_id.cmp(&b.profile.worker_id));
+        workers.truncate(self.config.policy.max_remote_workers);
+        // The origin comes first and takes part like everybody else.
+        workers.insert(0, origin);
+
+        let (ids, shares): (Vec<String>, Vec<u64>) = if policy == SchedulingPolicy::RoundRobin {
+            let first = self.next_turn.fetch_add(1, Ordering::Relaxed);
+            let shares = baseline::round_robin(descriptor.records, workers.len(), first);
+            let ids = workers.into_iter().map(|w| w.profile.worker_id);
+            (ids.collect(), shares)
+        } else {
+            let started = Instant::now();
+            let mut probed = self.probe(workers, &learner).await;
+            *probing += started.elapsed();
+            let id = |p: &Probed| p.registered.profile.worker_id.clone();
+            probed.sort_by_key(|p| id(p) != origin_id);
+            if probed.first().map(id).as_ref() != Some(&origin_id) {
+                return local_plan("origin_unreachable");
+            }
+            let loads: Vec<f64> = probed
+                .iter()
+                .map(|p| {
+                    let cores = f64::from(p.registered.profile.cpu_cores.max(1));
+                    let utilization = p.candidate.telemetry.cpu_utilization;
+                    utilization.max(f64::from(p.active_tasks) / cores)
+                })
+                .collect();
+            let shares = baseline::least_loaded(descriptor.records, &loads);
+            (probed.iter().map(id).collect(), shares)
+        };
+
+        let mut remote_records = Vec::new();
+        let mut planned_workers = Vec::new();
+        for (worker, share) in ids.iter().zip(&shares).skip(1) {
+            let mut rest = *share;
+            while rest > 0 {
+                let part = rest.min(MAX_RECORDS_PER_SUBTASK);
+                remote_records.push(part);
+                planned_workers.push(worker.clone());
+                rest -= part;
+            }
+        }
+        if remote_records.is_empty() {
+            return local_plan("no_eligible_remote_worker");
+        }
+        // Only for the deadline of the parts: what the largest share would take
+        // on the origin.
+        let largest = shares.iter().copied().max().unwrap_or(0) as f64;
+        let plan = JobPlan {
+            job_id: descriptor.job_id.clone(),
+            state: JobState::AwaitingSubtasks as i32,
+            reason: "baseline".into(),
+            local_records: shares[0],
+            remote_records,
+            estimated_local_ms: descriptor.estimated_local_ms,
+            estimated_offload_ms: descriptor.estimated_local_ms * largest
+                / descriptor.records as f64,
+            ..JobPlan::default()
+        };
+        let basis = PlanBasis {
+            learner: Some(Arc::new(learner)),
+            ..PlanBasis::default()
+        };
+        (plan, planned_workers, basis)
+    }
+
     /// The plan for a partitionable job, the worker each of its remote parts was
-    /// sized for, and what the plan assumes.
+    /// sized for, and what the plan assumes. The job is adapted by `own_learner`,
+    /// or by the state shared by all jobs if it is `None`.
     async fn plan(
         &self,
         origin: RegisteredWorker,
         descriptor: &JobDescriptor,
+        own_learner: Option<Arc<AdaptiveScheduler>>,
+        probing: &mut Duration,
     ) -> (JobPlan, Vec<String>, PlanBasis) {
         let local_plan = |reason, rejected| {
             let plan = local_plan(descriptor, reason, rejected);
             (plan, Vec::new(), PlanBasis::default())
         };
+        let learner = self.learner(&own_learner);
         let origin_id = origin.profile.worker_id.clone();
         let mut workers = self
             .real_workers_except(std::slice::from_ref(&origin_id))
@@ -468,7 +643,9 @@ impl OffloadCoordinator {
         }
         workers.push(origin);
 
-        let probed = self.probe(workers).await;
+        let started = Instant::now();
+        let probed = self.probe(workers, learner).await;
+        *probing += started.elapsed();
         let Some(origin_probe) = probed
             .iter()
             .find(|p| p.registered.profile.worker_id == origin_id)
@@ -519,7 +696,7 @@ impl OffloadCoordinator {
                     .iter()
                     .find(|p| p.registered.profile.worker_id == e.worker_id)?;
                 let prior_ms = e.execution_time_ms * scale;
-                let execution_time_ms = self.adaptive.predict_offloaded(
+                let execution_time_ms = learner.predict_offloaded(
                     &e.worker_id,
                     nominal,
                     prior_ms,
@@ -578,6 +755,7 @@ impl OffloadCoordinator {
                     source: Some(ranking.source),
                     origin_link: Some(input.origin_link),
                     part_ms,
+                    learner: own_learner.clone(),
                 };
                 (plan, workers, basis)
             }
@@ -778,12 +956,13 @@ impl OffloadCoordinator {
         others: &[RegisteredWorker],
     ) -> Reviewed {
         const PLANNED: &str = "planned";
-        let policy = self.adaptive.config.replan;
+        let adaptive = self.learner(&attempt.learner).config;
+        let policy = adaptive.replan;
         let cost_now = self
             .part_costs(attempt, &planned)
             .and_then(|costs| costs.values().next().copied());
         let Some(now) = cost_now.filter(|cost| {
-            self.adaptive.config.enabled && policy.is_degraded(attempt.planned_ms, cost.total_ms)
+            adaptive.enabled && policy.is_degraded(attempt.planned_ms, cost.total_ms)
         }) else {
             return Reviewed::Take(planned, PLANNED);
         };
@@ -845,7 +1024,7 @@ impl OffloadCoordinator {
             let worker = workers
                 .iter()
                 .find(|p| p.registered.profile.worker_id == estimate.worker_id)?;
-            let execution_ms = self.adaptive.predict_offloaded(
+            let execution_ms = self.learner(&attempt.learner).predict_offloaded(
                 &estimate.worker_id,
                 nominal_ms(attempt.records, attempt.rounds),
                 estimate.execution_time_ms * attempt.scale * share,
@@ -881,7 +1060,8 @@ impl OffloadCoordinator {
         });
         let mut busy = workers.len() < known;
 
-        let mut probed = self.probe(workers).await;
+        let learner = self.learner(&attempt.learner);
+        let mut probed = self.probe(workers, learner).await;
         let answered = probed.len();
         probed.retain(|p| p.has_free_core(&attempt.occupied));
         busy |= probed.len() < answered;
@@ -901,9 +1081,10 @@ impl OffloadCoordinator {
         costs: Option<&HashMap<String, PartCost>>,
         workers: &[Probed],
         bytes: f64,
+        learner: &AdaptiveScheduler,
     ) -> Choice {
         let before = predicted.estimates.clone();
-        let Some(costs) = costs.filter(|_| self.adaptive.config.enabled) else {
+        let Some(costs) = costs.filter(|_| learner.config.enabled) else {
             return Choice::new(&before, predicted, Selection::BestScore);
         };
         let mut estimates = predicted.estimates;
@@ -957,7 +1138,13 @@ impl OffloadCoordinator {
             outcome: ranking,
             predicted,
             ..
-        } = self.adjust(predicted, costs.as_ref(), &workers, bytes);
+        } = self.adjust(
+            predicted,
+            costs.as_ref(),
+            &workers,
+            bytes,
+            self.learner(&attempt.learner),
+        );
         let decision_seconds = started.elapsed().as_secs_f64();
 
         let best = &ranking.estimates.first()?.worker_id;
@@ -980,14 +1167,17 @@ impl OffloadCoordinator {
             + Duration::from_secs_f64(
                 attempt.estimated_offload_ms / 1000.0 * TIMEOUT_ESTIMATE_FACTOR,
             );
+        let assigned_at = Instant::now();
         let assignment = Assignment {
             id: Uuid::new_v4(),
             worker: worker.profile.clone(),
             worker_session,
             workload: workload.clone(),
             submitted_at: attempt.submitted_at,
-            deadline: Instant::now() + timeout,
+            deadline: assigned_at + timeout,
             expectation,
+            assigned_at,
+            learner: attempt.learner.clone(),
             confirmed_at: None,
             is_backup: matches!(role, Role::Backup(_)),
         };
@@ -1082,7 +1272,7 @@ impl OffloadCoordinator {
                 let ack = ack.into_inner();
                 if ack.accepted {
                     // The worker has received and checked the whole input.
-                    self.adaptive.observe_transfer(
+                    self.learner(&attempt.learner).observe_transfer(
                         worker_id,
                         attempt.input.len(),
                         started.elapsed(),
@@ -1099,9 +1289,14 @@ impl OffloadCoordinator {
     /// the subtask is pending again.
     fn worker_was_busy(&self, job_id: &str, index: u32, assignment_id: Uuid, detail: &str) -> bool {
         const REASON: &str = "worker_busy";
-        let released = self
-            .table()
-            .release_assignment(job_id, index, assignment_id);
+        let released = {
+            let mut table = self.table();
+            let released = table.release_assignment(job_id, index, assignment_id);
+            if let Some((assignment, _)) = &released {
+                table.log_attempt(job_id, attempt_report(index, assignment, REASON, None));
+            }
+            released
+        };
         let Some((assignment, released_to_pending)) = released else {
             return false;
         };
@@ -1126,9 +1321,17 @@ impl OffloadCoordinator {
         reason: &'static str,
         detail: &str,
     ) -> bool {
-        let next = self
-            .table()
-            .fail_attempt(job_id, index, assignment_id, reason);
+        let next = {
+            let mut table = self.table();
+            let next = table.fail_attempt(job_id, index, assignment_id, reason);
+            if let AfterFailure::Retry(assignment)
+            | AfterFailure::Covered(assignment)
+            | AfterFailure::Exhausted(assignment) = &next
+            {
+                table.log_attempt(job_id, attempt_report(index, assignment, reason, None));
+            }
+            next
+        };
         let is_covered = matches!(next, AfterFailure::Covered(_));
         let (assignment, retry) = match next {
             AfterFailure::NotCurrent => return false,
@@ -1171,7 +1374,7 @@ impl OffloadCoordinator {
         };
         let elapsed_ms = confirmed_at.elapsed().as_secs_f64() * 1000.0;
         if elapsed_ms > expected.expected_ms {
-            self.adaptive.observe_execution(
+            self.learner(&assignment.learner).observe_execution(
                 &assignment.worker.worker_id,
                 WorkClass::Offload,
                 expected.nominal_ms,
@@ -1190,7 +1393,7 @@ impl OffloadCoordinator {
             expected.expected_ms,
             actual_ms,
         );
-        self.adaptive.observe_execution(
+        self.learner(&assignment.learner).observe_execution(
             &assignment.worker.worker_id,
             WorkClass::Offload,
             expected.nominal_ms,
@@ -1318,10 +1521,21 @@ impl OffloadCoordinator {
             let index = table
                 .locate(&job_id, &subtask_id)
                 .ok_or(JobError::Unknown)?;
-            (
-                index,
-                table.accept_result(worker_id, index, assignment_id, result),
-            )
+            let verdict = table.accept_result(worker_id, index, assignment_id, result);
+            // Before the origin can collect the result and end the job.
+            if let Verdict::Accepted {
+                assignment,
+                overtaken,
+            } = &verdict
+            {
+                let report = attempt_report(index, assignment, "completed", Some(measured.0));
+                table.log_attempt(&job_id, report);
+                if let Some(overtaken) = overtaken {
+                    let report = attempt_report(index, overtaken, "overtaken", None);
+                    table.log_attempt(&job_id, report);
+                }
+            }
+            (index, verdict)
         };
 
         let (label, outcome) = match verdict {
@@ -1409,6 +1623,10 @@ impl OffloadCoordinator {
                 });
             }
         }
+    }
+
+    pub fn ended_attempts(&self, job_id: &str) -> Vec<AttemptReport> {
+        self.table().ended_attempts(job_id)
     }
 
     /// Apply the origin's report on how its job ended.
@@ -1529,6 +1747,31 @@ async fn active_tasks(channels: &ChannelPool, registered: &RegisteredWorker) -> 
         .inspect_err(|error| eprintln!("Could not read the status of {worker_id}: {error}"))
         .ok()?;
     Some(status.into_inner().active_tasks)
+}
+
+/// Describe an attempt that has just ended. `execution_ms` is what the worker
+/// measured.
+fn attempt_report(
+    index: u32,
+    assignment: &Assignment,
+    outcome: &str,
+    execution_ms: Option<f64>,
+) -> AttemptReport {
+    let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+    let assigned_at = assignment.assigned_at;
+    AttemptReport {
+        index,
+        worker_id: assignment.worker.worker_id.clone(),
+        records: assignment.workload.input_size_bytes / RECORD_BYTES,
+        is_backup: assignment.is_backup,
+        outcome: outcome.into(),
+        expected_ms: assignment.expectation.expected_ms,
+        execution_ms,
+        input_delivery_ms: assignment
+            .confirmed_at
+            .map(|at| ms(at.saturating_duration_since(assigned_at))),
+        turnaround_ms: ms(assigned_at.elapsed()),
+    }
 }
 
 fn estimates(descriptor: &JobDescriptor, split: &SplitEstimate) -> JobPlan {

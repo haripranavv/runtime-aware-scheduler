@@ -26,8 +26,10 @@ use scheduler_core::{NodeProfile, Workload};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::adaptive::AdaptiveScheduler;
 use crate::worker::{
-    JobKind, JobPlan, JobState, ResultDisposition, SubtaskOutcome, SubtaskResult, SubtaskState,
+    AttemptReport, JobKind, JobPlan, JobState, ResultDisposition, SubtaskOutcome, SubtaskResult,
+    SubtaskState,
 };
 
 /// Finished jobs kept, without payloads, to answer repeated calls.
@@ -62,6 +64,9 @@ pub struct Assignment {
     pub submitted_at: DateTime<Utc>,
     pub deadline: Instant,
     pub expectation: Expectation,
+    pub assigned_at: Instant,
+    /// The job's own learner, see [`PlanBasis::learner`].
+    pub learner: Option<Arc<AdaptiveScheduler>>,
     /// When the worker confirmed that it is executing the assignment.
     pub confirmed_at: Option<Instant>,
     /// Whether it was started alongside a straggler.
@@ -89,6 +94,9 @@ pub struct PlanBasis {
     pub origin_link: Option<Link>,
     /// Expected duration of each remote part, with its transfers.
     pub part_ms: Vec<f64>,
+    /// What adapts this job instead of the master's shared state, so that jobs of
+    /// a benchmark do not influence each other through it.
+    pub learner: Option<Arc<AdaptiveScheduler>>,
 }
 
 /// An attempt that takes conspicuously long.
@@ -169,6 +177,8 @@ struct Job {
     plan: JobPlan,
     basis: PlanBasis,
     subtasks: Vec<Subtask>,
+    /// Attempts that have ended.
+    attempts: Vec<AttemptReport>,
     last_contact: Instant,
     idle_limit: Duration,
     /// Signalled when the origin may have something to collect.
@@ -238,6 +248,7 @@ pub struct PendingAttempt {
     /// When the origin could have this part done, after its own share and the
     /// parts already returned to it.
     pub origin_ms: f64,
+    pub learner: Option<Arc<AdaptiveScheduler>>,
 }
 
 /// What follows from an attempt that did not produce a result.
@@ -384,6 +395,7 @@ impl JobTable {
                 plan: new.plan,
                 basis: new.basis,
                 subtasks,
+                attempts: Vec::new(),
                 last_contact: now,
                 idle_limit: new.idle_limit,
                 changed: Arc::new(Notify::new()),
@@ -541,6 +553,7 @@ impl JobTable {
                 .unwrap_or(0.0),
             origin_ms: job.plan.estimated_offload_ms
                 + job.plan.estimated_local_ms * for_origin as f64 / job_records.max(1) as f64,
+            learner: job.basis.learner.clone(),
         })
     }
 
@@ -605,6 +618,10 @@ impl JobTable {
         let max_attempts = self.max_attempts;
         let mut found = Vec::new();
         for (job_id, job) in self.jobs.iter_mut().filter(|(_, job)| !job.is_finished()) {
+            let learner = job.basis.learner.as_ref();
+            if learner.is_some_and(|learner| !learner.config.enabled) {
+                continue;
+            }
             // How long finished parts took, relative to their size.
             let mut paces: Vec<f64> = job
                 .subtasks
@@ -865,6 +882,20 @@ impl JobTable {
         }
     }
 
+    /// Remember how an attempt ended.
+    pub fn log_attempt(&mut self, job_id: &str, attempt: AttemptReport) {
+        if let Some(job) = self.jobs.get_mut(job_id) {
+            job.attempts.push(attempt);
+        }
+    }
+
+    /// The attempts of a job that have ended, in that order.
+    pub fn ended_attempts(&self, job_id: &str) -> Vec<AttemptReport> {
+        self.jobs
+            .get(job_id)
+            .map_or_else(Vec::new, |job| job.attempts.clone())
+    }
+
     /// Attempts in flight, for the timeout and liveness checks.
     pub fn in_flight(&self) -> Vec<(String, u32, Assignment)> {
         let mut found = Vec::new();
@@ -1116,6 +1147,8 @@ mod tests {
                 expected_ms: 1_000.0,
                 cpu_utilization: 0.1,
             },
+            assigned_at: Instant::now(),
+            learner: None,
             confirmed_at: None,
             is_backup: false,
         }

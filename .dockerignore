@@ -1,0 +1,12 @@
+# Only what the Dockerfile copies.
+*
+!Cargo.toml
+!Cargo.lock
+!proto
+!migrations
+!scheduler-core
+!controller
+!worker-agent
+!models/artifacts/scheduler_mlp.onnx
+**/target
+**/.env*

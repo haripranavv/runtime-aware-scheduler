@@ -90,8 +90,21 @@ impl PredictorSetup {
     }
 }
 
+/// The process-wide ONNX Runtime environment. The library creates only one in the
+/// lifetime of a process, so it is kept for any model loaded later.
+fn environment() -> Result<Environment, String> {
+    static SHARED: Mutex<Option<Environment>> = Mutex::new(None);
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(environment) = &*shared {
+        return Ok(environment.clone());
+    }
+    let environment = ort::init()
+        .build()
+        .map_err(|e| format!("Failed to initialize ONNX Runtime environment: {e}"))?;
+    Ok(shared.insert(environment).clone())
+}
+
 pub struct OnnxPredictor {
-    _env: Environment,
     session: Mutex<Session>,
     model_path: PathBuf,
     model_sha256: String,
@@ -119,11 +132,7 @@ impl OnnxPredictor {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
 
-        let env = ort::init()
-            .build()
-            .map_err(|e| format!("Failed to initialize ONNX Runtime environment: {e}"))?;
-
-        let session = Session::builder(&env)
+        let session = Session::builder(&environment()?)
             .map_err(|e| format!("Failed to create ONNX session builder: {e}"))?
             .with_intra_threads(1)
             .map_err(|e| format!("Failed to configure ONNX threads: {e}"))?
@@ -136,7 +145,6 @@ impl OnnxPredictor {
             })?;
 
         let predictor = Self {
-            _env: env,
             session: Mutex::new(session),
             model_path,
             model_sha256,

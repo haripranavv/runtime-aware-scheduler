@@ -444,6 +444,7 @@ impl Origin {
             records: 300,
             rounds: 1_000_000,
             estimated_local_ms: 3_000.0,
+            policy: None,
         }
     }
 
@@ -1408,5 +1409,218 @@ async fn evaluate_straggler_mitigation() {
             "EVALUATION stalling={stalling}: off={:?} ms, on={:?} ms",
             measured[0], measured[1]
         );
+    }
+}
+
+// Phase 4: policies compared in a benchmark.
+
+fn comparing() -> OffloadConfig {
+    OffloadConfig {
+        allow_policy_choice: true,
+        ..OffloadConfig::default()
+    }
+}
+
+fn with_policy(origin: &Origin, job_id: &str, policy: SchedulingPolicy) -> JobDescriptor {
+    JobDescriptor {
+        policy: Some(policy as i32),
+        ..origin.describe(job_id)
+    }
+}
+
+/// Run a job to its end and return its plan and the attempts it took.
+async fn complete(descriptor: JobDescriptor, origin: &mut Origin) -> (JobPlan, Vec<AttemptReport>) {
+    let plan = origin.plan(descriptor).await;
+    origin.submit_parts(&plan).await;
+    let outcomes = origin.collect_all(&plan).await;
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o.state() == SubtaskState::Completed)
+    );
+    let ack = origin.report(&plan.job_id, &[]).await;
+    assert!(ack.accepted, "{}", ack.message);
+    (plan, ack.attempts)
+}
+
+#[tokio::test]
+async fn a_policy_can_be_chosen_only_if_the_master_allows_it() {
+    let refusal = |mut origin: Origin, policy: i32| async move {
+        let descriptor = JobDescriptor {
+            policy: Some(policy),
+            ..origin.describe("job")
+        };
+        origin.client.submit_job(descriptor).await.unwrap_err()
+    };
+    let round_robin = SchedulingPolicy::RoundRobin as i32;
+
+    let master = Master::start().await;
+    let refused = refusal(master.origin().await, round_robin).await;
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    // Without a choice nothing changes.
+    let mut origin = master.origin().await;
+    assert_eq!(origin.plan(origin.describe("usual")).await.policy, None);
+
+    let master = Master::start_with(comparing()).await;
+    for unknown in [0, 99] {
+        let refused = refusal(master.origin().await, unknown).await;
+        assert_eq!(refused.code(), Code::InvalidArgument);
+    }
+
+    // Results without adaptation must not be recorded as adaptive.
+    let switched_off = AdaptiveConfig {
+        enabled: false,
+        ..AdaptiveConfig::default()
+    };
+    let master = Master::start_adaptive(comparing(), switched_off).await;
+    let adaptive = SchedulingPolicy::Adaptive as i32;
+    let refused = refusal(master.origin().await, adaptive).await;
+    assert_eq!(refused.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn each_policy_splits_the_job_its_own_way() {
+    let master = Master::start_with(comparing()).await;
+    let mut origin = master.origin().await;
+    // One busy worker and one that is idle.
+    let busy = master.worker("busy", Behaviour::Complete).await;
+    let _idle = master.worker("idle", Behaviour::Complete).await;
+    *busy.conditions.lock().unwrap() = Some((0.9, 1.0, 1000.0));
+
+    let mut shares = HashMap::new();
+    for policy in [
+        SchedulingPolicy::Adaptive,
+        SchedulingPolicy::AdaptiveCold,
+        SchedulingPolicy::Static,
+        SchedulingPolicy::LocalOnly,
+        SchedulingPolicy::RoundRobin,
+        SchedulingPolicy::LeastLoaded,
+    ] {
+        let job_id = policy.as_str_name();
+        let (plan, attempts) = complete(with_policy(&origin, job_id, policy), &mut origin).await;
+        assert_eq!(plan.policy, Some(policy as i32));
+        let remote: u64 = plan.remote_records.iter().sum();
+        assert_eq!(plan.local_records + remote, 300, "{job_id}");
+        assert!(plan.planning_ms >= plan.decision_ms, "{job_id}");
+        assert_eq!(attempts.len(), plan.remote_records.len());
+        assert!(attempts.iter().all(|a| a.outcome == "completed"));
+
+        let mut share = HashMap::from([("busy".to_string(), 0), ("idle".to_string(), 0)]);
+        for (worker, records) in master.coordinator.table().allocation(job_id) {
+            *share.get_mut(&worker).unwrap() += records;
+        }
+        shares.insert(job_id, (plan.local_records, share["busy"], share["idle"]));
+    }
+    let of = |policy: SchedulingPolicy| shares[policy.as_str_name()];
+
+    assert_eq!(of(SchedulingPolicy::LocalOnly), (300, 0, 0));
+    // Equal shares, up to one of the 64 chunks, however busy a worker is.
+    let (local, busy, idle) = of(SchedulingPolicy::RoundRobin);
+    assert!([local, busy, idle].iter().all(|n| (95..=105).contains(n)));
+    // The busy worker is above everyone's final load; the others share equally.
+    let (local, busy, idle) = of(SchedulingPolicy::LeastLoaded);
+    assert_eq!(busy, 0);
+    assert!(local.abs_diff(idle) <= 5, "{local} {idle}");
+    // The cost-based split gives a busy worker less, but not by counting chunks.
+    let (_, busy, idle) = of(SchedulingPolicy::Static);
+    assert!(busy < idle);
+}
+
+#[tokio::test]
+async fn round_robin_begins_with_another_participant_each_time() {
+    let master = Master::start_with(comparing()).await;
+    let mut origin = master.origin().await;
+    let _a = master.worker("a", Behaviour::Complete).await;
+    let _b = master.worker("b", Behaviour::Complete).await;
+    let mut local = Vec::new();
+    for job in 0..3 {
+        let descriptor = JobDescriptor {
+            records: 6_400,
+            ..with_policy(&origin, &format!("job-{job}"), SchedulingPolicy::RoundRobin)
+        };
+        local.push(complete(descriptor, &mut origin).await.0.local_records);
+    }
+    assert_eq!(local, [2_200, 2_100, 2_100]);
+}
+
+#[tokio::test]
+async fn only_jobs_of_the_adaptive_policy_teach_the_scheduler() {
+    let master = Master::start_with(comparing()).await;
+    let mut origin = master.origin().await;
+    // Takes ten times as long as the scheduler expects.
+    let slow = StubWorker {
+        ms_per_record: Some(100.0),
+        ..master.stub(Behaviour::Complete)
+    };
+    let port = master.serve(&slow).await;
+    master.register("slow", WorkerKind::Real, port).await;
+
+    let remote = |plan: &JobPlan| plan.remote_records.iter().sum::<u64>();
+    let (first, _) = complete(
+        with_policy(&origin, "before", SchedulingPolicy::AdaptiveCold),
+        &mut origin,
+    )
+    .await;
+    assert!(remote(&first) > 0);
+    for (index, policy) in [
+        SchedulingPolicy::Static,
+        SchedulingPolicy::RoundRobin,
+        SchedulingPolicy::LeastLoaded,
+        SchedulingPolicy::AdaptiveCold,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        complete(
+            with_policy(&origin, &format!("other-{index}"), policy),
+            &mut origin,
+        )
+        .await;
+    }
+    let (unaffected, _) = complete(
+        with_policy(&origin, "first", SchedulingPolicy::Adaptive),
+        &mut origin,
+    )
+    .await;
+    assert!(remote(&unaffected).abs_diff(remote(&first)) <= 15);
+
+    // Its own result counts.
+    let taught = with_policy(&origin, "second", SchedulingPolicy::Adaptive);
+    let taught = origin.plan(taught).await;
+    assert!(remote(&taught) < remote(&first) * 2 / 3, "{taught:?}");
+    // A cold start knows nothing of it.
+    let cold = with_policy(&origin, "cold", SchedulingPolicy::AdaptiveCold);
+    let cold = origin.plan(cold).await;
+    assert!(remote(&cold).abs_diff(remote(&first)) <= 15);
+}
+
+#[tokio::test]
+async fn failures_are_recovered_from_under_a_baseline_and_reported() {
+    let master = Master::start_with(comparing()).await;
+    let mut origin = master.origin().await;
+    let _bad = master.worker("a-bad", Behaviour::ReportFailure).await;
+    let _good = master.worker("b-good", Behaviour::Complete).await;
+
+    let descriptor = with_policy(&origin, "job", SchedulingPolicy::RoundRobin);
+    let (_, attempts) = complete(descriptor, &mut origin).await;
+    let ended: HashSet<_> = attempts
+        .iter()
+        .map(|a| (a.worker_id.as_str(), a.outcome.as_str(), a.index))
+        .collect();
+    assert_eq!(
+        ended,
+        HashSet::from([
+            ("a-bad", "execution_failed", 0),
+            ("b-good", "completed", 0),
+            ("b-good", "completed", 1),
+        ])
+    );
+    for attempt in attempts {
+        assert_eq!(
+            attempt.execution_ms.is_some(),
+            attempt.outcome == "completed"
+        );
+        assert!(attempt.turnaround_ms > 0.0);
+        assert_eq!(attempt.expected_ms, 0.0, "a baseline expects nothing");
     }
 }

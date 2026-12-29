@@ -65,6 +65,7 @@ impl Process {
             // a database that the test would then write to.
             .env_remove("DATABASE_URL")
             .env_remove("JOB_KIND")
+            .env_remove("BENCH_OUTPUT")
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -132,6 +133,19 @@ fn start_master(port: u16) -> Process {
 }
 
 fn start_master_with(port: u16, adaptive: bool, predictor: &str) -> Process {
+    start_configured_master(port, adaptive, predictor, false)
+}
+
+fn start_master_allowing_policies(port: u16) -> Process {
+    start_configured_master(port, true, "heuristic", true)
+}
+
+fn start_configured_master(
+    port: u16,
+    adaptive: bool,
+    predictor: &str,
+    allow_policies: bool,
+) -> Process {
     let model =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/artifacts/scheduler_mlp.onnx");
     let master = Process::start(
@@ -144,6 +158,7 @@ fn start_master_with(port: u16, adaptive: bool, predictor: &str) -> Process {
             ("SCHEDULER_MODEL_PATH", model.display().to_string()),
             ("SYNTHETIC_TASKS", "false".into()),
             ("ADAPTIVE_SCHEDULING", adaptive.to_string()),
+            ("ALLOW_BENCHMARK_POLICIES", allow_policies.to_string()),
             ("WORKER_LEASE_SECONDS", "3".into()),
             ("HEARTBEAT_INTERVAL_SECONDS", "1".into()),
         ],
@@ -320,4 +335,51 @@ fn parts_go_to_the_workers_they_were_planned_for() {
     }
     assert!(!master.output().contains("failed on"));
     master.wait_for("JOB_STATE_COMPLETED by origin");
+}
+
+/// The benchmark runner against a real master: every policy completes the same
+/// job with the same result, and each run is recorded.
+#[test]
+fn benchmark_records_every_policy() {
+    let port = free_port();
+    let _master = start_master_allowing_policies(port);
+    let _helper = start_worker("helper", port, &[]);
+    let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("bench-{port}.jsonl"));
+    let _ = std::fs::remove_file(&output);
+    let origin = start_worker(
+        "origin",
+        port,
+        &[
+            ("BENCH_OUTPUT", output.display().to_string()),
+            ("BENCH_ENVIRONMENT", "loopback".into()),
+            ("BENCH_CASES", format!("2000x{LONG_JOB_ROUNDS}")),
+            ("BENCH_RUNS", "1".into()),
+            ("BENCH_WARMUP", "1".into()),
+            ("BENCH_PAUSE_MS", "100".into()),
+            ("JOB_START_DELAY_SECONDS", "2".into()),
+        ],
+    );
+    origin.wait_for("[BENCH] FINISHED");
+
+    let lines = std::fs::read_to_string(&output).unwrap();
+    std::fs::remove_file(&output).unwrap();
+    let jobs: Vec<&str> = lines
+        .lines()
+        .filter(|l| l.contains(r#""type":"job""#))
+        .collect();
+    assert_eq!(jobs.len(), 7, "{lines}");
+    assert!(
+        jobs.iter().all(|job| job.contains(r#""failure":null"#)),
+        "{lines}"
+    );
+    let checksum = |job: &str| job.split_once("result_sha256").unwrap().1[..70].to_string();
+    assert!(
+        jobs.iter().all(|job| checksum(job) == checksum(jobs[0])),
+        "{lines}"
+    );
+    for policy in ["round_robin", "least_loaded"] {
+        let label = format!(r#""policy":"{policy}""#);
+        let job = jobs.iter().find(|job| job.contains(&label)).unwrap();
+        assert!(job.contains(r#""remote_busy_ms":{"helper":"#), "{job}");
+    }
 }

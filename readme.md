@@ -86,8 +86,8 @@ See [the offloading documentation](docs/phase2-offloading.md).
 | ML Model Inference | ONNX Runtime |
 | Monitoring | Prometheus |
 | Persistence | PostgreSQL |
-| Containerization | Docker (planned) |
-| Development Environment | Linux |
+| Containerization | Docker, Compose |
+| Development Environment | Windows 11 |
 
 ## Current Implementation
 
@@ -214,7 +214,15 @@ The controller learns from what it observes at run time:
 
 It can be switched off with `ADAPTIVE_SCHEDULING=false`. See [the adaptive scheduling documentation](docs/phase3-adaptive-scheduling.md).
 
-### 11. Persistence and Monitoring
+### 11. Benchmarking
+
+An original worker can run the same jobs under several policies in random order: local-only, Round Robin, Least Loaded, the cost-based split without adaptation, and the adaptive scheduler. All share the same execution, verification and recovery. Every run is recorded, including failed ones. See [the benchmark documentation](docs/phase4-benchmarks.md), which also explains why HEFT is not included.
+
+### 12. Docker
+
+Compose starts the master, PostgreSQL, two simulated workers and optionally Prometheus. Real workers run natively on Windows. See [the Docker documentation](docs/phase4-docker.md).
+
+### 13. Persistence and Monitoring
 
 - With `DATABASE_URL` set, the controller records scheduling decisions, worker estimates, telemetry snapshots, and executions in PostgreSQL. Without it, scheduling continues and nothing is recorded.
 - The controller and workers expose Prometheus metrics, by default on port 9090 and on the worker's port plus 1000.
@@ -247,6 +255,7 @@ runtime-aware-scheduler/
 │   │   ├── lib.rs
 │   │   ├── adaptive.rs
 │   │   ├── adaptive_tests.rs
+│   │   ├── baseline.rs
 │   │   ├── offload.rs
 │   │   └── scheduler.rs
 │   └── Cargo.toml
@@ -255,6 +264,7 @@ runtime-aware-scheduler/
 │   ├── src/
 │   │   ├── main.rs
 │   │   ├── active_tasks.rs
+│   │   ├── benchmark.rs
 │   │   ├── job_client.rs
 │   │   ├── job_owner.rs
 │   │   ├── job_owner_tests.rs
@@ -277,7 +287,8 @@ runtime-aware-scheduler/
 │
 ├── migrations/
 │   ├── 0001_initial_schema.sql
-│   └── 0002_adaptive_scheduling.sql
+│   ├── 0002_adaptive_scheduling.sql
+│   └── 0003_prediction_source_heuristic.sql
 │
 ├── models/
 │   ├── artifacts/
@@ -292,11 +303,28 @@ runtime-aware-scheduler/
 ├── docs/
 │   ├── phase1-wlan-setup.md
 │   ├── phase2-offloading.md
-│   └── phase3-adaptive-scheduling.md
+│   ├── phase3-adaptive-scheduling.md
+│   ├── phase4-benchmarks.md
+│   ├── phase4-docker.md
+│   └── phase4-wlan-validation.md
 │
+├── benchmarks/
+│   ├── results/
+│   ├── analyze.py
+│   └── test_analyze.py
+│
+├── scripts/
+│   └── wlan/
+│
+├── docker/
+│   └── prometheus.yml
+│
+├── Dockerfile
+├── compose.yaml
 ├── Cargo.toml
 ├── Cargo.lock
 ├── .gitattributes
+├── .dockerignore
 ├── .gitignore
 └── readme.md
 ```
@@ -368,11 +396,11 @@ Checked items are implemented; unchecked items are planned.
 - [x] Task deferral when no suitable worker is available.
 - [x] Distributed offloading of a partitionable workload (tested on one machine).
 - [x] Adaptive scheduling from execution feedback, with straggler handling (tested on one machine).
-- [ ] Validation across separate machines on a wireless LAN.
+- [ ] Validation across separate machines on a wireless LAN ([procedure and scripts](docs/phase4-wlan-validation.md) ready, not carried out).
 - [x] Memory-bandwidth unit correction and model retraining (synthetic data).
-- [ ] Docker packaging.
-- [ ] Benchmarking against baseline scheduling algorithms.
-- [ ] Performance evaluation and experimental analysis.
+- [ ] Docker packaging (written; the controller image is not built yet, see [what has been tested](docs/phase4-docker.md#what-has-been-tested)).
+- [x] Benchmarking against baseline scheduling algorithms (on one machine).
+- [ ] Performance evaluation on separate machines.
 
 ## Research Direction
 

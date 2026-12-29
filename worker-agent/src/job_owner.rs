@@ -21,8 +21,8 @@ use crate::partition::{
     Aggregator, Part, execute, is_partitionable, partition, sample_input, verify_part,
 };
 use crate::worker::{
-    CollectRequest, JobDescriptor, JobKind, JobPlan, JobReport, JobState, SubtaskState,
-    SubtaskSubmission,
+    AttemptReport, CollectRequest, JobDescriptor, JobKind, JobPlan, JobReport, JobState,
+    SchedulingPolicy, SubtaskState, SubtaskSubmission,
 };
 
 /// Time spent on timing samples of a job, and the length of one sample.
@@ -39,6 +39,8 @@ pub struct JobSpec {
     pub kind: JobKind,
     pub rounds: u32,
     pub input: Vec<u8>,
+    /// How the master is to schedule it, for benchmarks; `None` leaves it to it.
+    pub policy: Option<SchedulingPolicy>,
 }
 
 impl JobSpec {
@@ -47,10 +49,11 @@ impl JobSpec {
             kind,
             rounds,
             input: sample_input(records),
+            policy: None,
         }
     }
 
-    fn records(&self) -> u64 {
+    pub fn records(&self) -> u64 {
         self.input.len() as u64 / scheduler_core::offload::RECORD_BYTES
     }
 }
@@ -68,6 +71,24 @@ pub enum PartSource {
     Recovered(String),
 }
 
+/// Measured by the origin while it ran a job.
+#[derive(Debug, Clone, Default)]
+pub struct JobTimings {
+    /// From describing the job until its plan arrived.
+    pub plan_ms: f64,
+    /// Computing the origin's own share.
+    pub own_ms: f64,
+    /// Computing parts that nobody else delivered.
+    pub recovery_ms: f64,
+    /// By part: handing its input to the master, and from the beginning of that
+    /// until its outcome arrived.
+    pub parts: BTreeMap<u32, (f64, f64)>,
+}
+
+fn ms_since(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
 #[derive(Debug)]
 pub struct JobOutcome {
     pub job_id: String,
@@ -79,6 +100,9 @@ pub struct JobOutcome {
     pub elapsed: Duration,
     /// Whether the master recorded the job as completed.
     pub confirmed_by_master: bool,
+    pub timings: JobTimings,
+    /// What the master recorded about each attempt at a remote part.
+    pub attempts: Vec<AttemptReport>,
 }
 
 /// A complete result and where its remote parts came from.
@@ -88,6 +112,15 @@ struct Assembled {
     /// Ids of the parts computed by the origin.
     recovered: Vec<String>,
     /// The master stopped answering, or no longer knows the job.
+    master_lost: bool,
+    timings: JobTimings,
+}
+
+/// What became of the remote parts.
+#[derive(Default)]
+struct Received {
+    sources: BTreeMap<u32, PartSource>,
+    timings: BTreeMap<u32, (f64, f64)>,
     master_lost: bool,
 }
 
@@ -185,6 +218,7 @@ impl JobOwner {
             spec.rounds
         );
 
+        let asked = Instant::now();
         let plan = match self.request_plan(&job_id, &spec, estimated_local_ms).await {
             Ok(plan) => Some(plan),
             Err(status) => {
@@ -192,6 +226,8 @@ impl JobOwner {
                 None
             }
         };
+
+        let plan_ms = ms_since(asked);
 
         // A plan that does not fit the job, or splits what cannot be split, is
         // not followed.
@@ -217,11 +253,16 @@ impl JobOwner {
 
         let assembled = self.assemble(&job_id, &spec, own_input, &parts).await;
         let elapsed = started.elapsed();
-        let confirmed_by_master = match &plan {
+        let (confirmed_by_master, attempts) = match &plan {
             Some(_) => self.report(&job_id, &assembled, elapsed).await,
-            None => false,
+            None => (false, Vec::new()),
         };
-        let Assembled { result, parts, .. } = assembled?;
+        let Assembled {
+            result,
+            parts,
+            timings,
+            ..
+        } = assembled?;
         Ok(JobOutcome {
             job_id,
             result,
@@ -229,6 +270,8 @@ impl JobOwner {
             parts,
             elapsed,
             confirmed_by_master,
+            timings: JobTimings { plan_ms, ..timings },
+            attempts,
         })
     }
 
@@ -242,13 +285,23 @@ impl JobOwner {
     ) -> Result<Assembled, String> {
         let mut aggregator = Aggregator::new(spec.records() as usize);
         let (kind, rounds) = (spec.kind, spec.rounds);
-        let (own_output, (received, master_lost)) = tokio::join!(
-            self.compute(move || execute(kind, rounds, &own_input)),
+        let own_share = move || {
+            let started = Instant::now();
+            execute(kind, rounds, &own_input).map(|output| (output, ms_since(started)))
+        };
+        let (own_output, received) = tokio::join!(
+            self.compute(own_share),
             self.run_remote_parts(job_id, spec, parts, &mut aggregator)
         );
-        aggregator.add_local(&own_output?)?;
+        let (own_output, own_ms) = own_output?;
+        aggregator.add_local(&own_output)?;
 
-        let mut sources = received;
+        let mut timings = JobTimings {
+            own_ms,
+            parts: received.timings,
+            ..JobTimings::default()
+        };
+        let mut sources = received.sources;
         let mut recovered = Vec::new();
         for part in parts {
             let source = sources
@@ -257,7 +310,9 @@ impl JobOwner {
             if let PartSource::Recovered(reason) = source {
                 println!("[JOB] {}: computing here ({reason})", part.subtask_id);
                 let input = part.input.clone();
+                let started = Instant::now();
                 let output = self.compute(move || execute(kind, rounds, &input)).await?;
+                timings.recovery_ms += ms_since(started);
                 aggregator.add_part(part, &output)?;
                 recovered.push(part.subtask_id.clone());
             }
@@ -267,7 +322,8 @@ impl JobOwner {
             result: aggregator.finish()?,
             parts: sources,
             recovered,
-            master_lost,
+            master_lost: received.master_lost,
+            timings,
         })
     }
 
@@ -289,6 +345,7 @@ impl JobOwner {
                 records: spec.records(),
                 rounds: spec.rounds,
                 estimated_local_ms,
+                policy: spec.policy.map(|policy| policy as i32),
             })
             .await?;
         Ok(plan.into_inner())
@@ -296,43 +353,48 @@ impl JobOwner {
 
     /// Hand out the remote parts and aggregate what comes back.
     ///
-    /// Returns where each part came from, and whether the master was lost. Parts
-    /// marked as recovered, or missing, have not been aggregated.
+    /// Parts marked as recovered, or missing, have not been aggregated.
     async fn run_remote_parts(
         &self,
         job_id: &str,
         spec: &JobSpec,
         parts: &[Part],
         aggregator: &mut Aggregator,
-    ) -> (BTreeMap<u32, PartSource>, bool) {
-        let mut sources = BTreeMap::new();
-        let lost = |mut sources: BTreeMap<u32, PartSource>, status: &Status| {
+    ) -> Received {
+        let mut received = Received::default();
+        let mut handed_over = BTreeMap::new();
+        let lost = |mut received: Received, status: &Status| {
             let reason = format!("the master was lost: {status}");
             eprintln!("[JOB] {job_id}: {reason}");
             for part in parts {
-                sources
+                received
+                    .sources
                     .entry(part.index)
                     .or_insert_with(|| PartSource::Recovered(reason.clone()));
             }
-            (sources, true)
+            received.master_lost = true;
+            received
         };
 
         // Shared by all parts: a master that is gone is waited for once, not once
         // for every part.
         let mut patience = Patience::new(self.master_grace);
         for part in parts {
+            let started = Instant::now();
             if let Err(status) = self.submit_part(job_id, part, &mut patience).await {
                 if patience.is_exhausted() {
-                    return lost(sources, &status);
+                    return lost(received, &status);
                 }
                 let reason = format!("could not be submitted: {status}");
-                sources.insert(part.index, PartSource::Recovered(reason));
+                let source = PartSource::Recovered(reason);
+                received.sources.insert(part.index, source);
             }
+            handed_over.insert(part.index, (started, ms_since(started)));
         }
 
         let mut acknowledged = Vec::new();
         let mut patience = Patience::new(self.master_grace);
-        while sources.len() < parts.len() {
+        while received.sources.len() < parts.len() {
             let response = match patience.ask(self.collect(job_id, &acknowledged)).await {
                 Ok(response) => response,
                 Err(status) => {
@@ -340,7 +402,7 @@ impl JobOwner {
                         continue;
                     }
                     // Unreachable for too long, or restarted without this job.
-                    return lost(sources, &status);
+                    return lost(received, &status);
                 }
             };
             patience = Patience::new(self.master_grace);
@@ -358,9 +420,13 @@ impl JobOwner {
             let part = parts
                 .get(outcome.index as usize)
                 .filter(|p| p.subtask_id == outcome.subtask_id);
-            let Some(part) = part.filter(|p| !sources.contains_key(&p.index)) else {
+            let Some(part) = part.filter(|p| !received.sources.contains_key(&p.index)) else {
                 continue;
             };
+            if let Some((started, submit_ms)) = handed_over.get(&part.index) {
+                let timing = (*submit_ms, ms_since(*started));
+                received.timings.insert(part.index, timing);
+            }
 
             let source = if outcome.state() == SubtaskState::Completed {
                 verify_part(
@@ -391,9 +457,9 @@ impl JobOwner {
                     outcome.attempts, outcome.message
                 ))
             };
-            sources.insert(part.index, source);
+            received.sources.insert(part.index, source);
         }
-        (sources, false)
+        received
     }
 
     async fn submit_part(
@@ -447,13 +513,14 @@ impl JobOwner {
             .map(tonic::Response::into_inner)
     }
 
-    /// Tell the master how the job ended. Returns whether it agreed.
+    /// Tell the master how the job ended. Returns whether it agreed, and what it
+    /// recorded about the attempts at remote parts.
     async fn report(
         &self,
         job_id: &str,
         assembled: &Result<Assembled, String>,
         elapsed: Duration,
-    ) -> bool {
+    ) -> (bool, Vec<AttemptReport>) {
         let mut report = JobReport {
             worker_id: self.master.worker_id.clone(),
             job_id: job_id.to_string(),
@@ -495,14 +562,14 @@ impl JobOwner {
                             ack.message
                         );
                     }
-                    return ack.accepted;
+                    return (ack.accepted, ack.attempts);
                 }
                 Err(status) => {
                     if !patience.permits_retry(&status).await {
                         eprintln!(
                             "[JOB] {job_id}: completion not recorded by the master: {status}"
                         );
-                        return false;
+                        return (false, Vec::new());
                     }
                 }
             }

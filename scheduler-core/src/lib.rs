@@ -1,4 +1,5 @@
 pub mod adaptive;
+pub mod baseline;
 pub mod offload;
 pub mod scheduler;
 

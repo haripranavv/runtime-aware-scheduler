@@ -257,6 +257,27 @@ message JobDescriptor {
   uint32 rounds = 7;
   // Extrapolated by the origin from a short measured sample of this job.
   double estimated_local_ms = 8;
+  // Phase 4: how to schedule this job, for benchmarks. Refused unless the master
+  // allows it. Without it the master schedules as it is configured.
+  optional SchedulingPolicy policy = 9;
+}
+
+// Phase 4: what can be compared in a benchmark. Execution, verification and the
+// recovery from failures are the same for all of them.
+enum SchedulingPolicy {
+  SCHEDULING_POLICY_UNSPECIFIED = 0;
+  // The proposed scheduler, with everything learned from earlier jobs.
+  SCHEDULING_POLICY_ADAPTIVE = 1;
+  // The same, but having learned nothing before this job.
+  SCHEDULING_POLICY_ADAPTIVE_COLD = 2;
+  // The same cost-based split without any run-time adaptation (Phase 2).
+  SCHEDULING_POLICY_STATIC = 3;
+  // The origin runs the whole job.
+  SCHEDULING_POLICY_LOCAL_ONLY = 4;
+  // Equal shares for all, dealt in turn.
+  SCHEDULING_POLICY_ROUND_ROBIN = 5;
+  // Shares that even out the current CPU utilization.
+  SCHEDULING_POLICY_LEAST_LOADED = 6;
 }
 
 message JobPlan {
@@ -278,6 +299,13 @@ message JobPlan {
   double estimated_local_energy_joules = 9;
   double estimated_offload_energy_joules = 10;
   double expected_benefit = 11;
+
+  // Phase 4: the policy requested by the job, if any.
+  optional SchedulingPolicy policy = 12;
+  // Measured by the master: making this plan, and the same without the time
+  // spent waiting for telemetry.
+  double planning_ms = 13;
+  double decision_ms = 14;
 }
 
 message SubtaskSubmission {
@@ -398,4 +426,25 @@ message JobReportAck {
   bool accepted = 1;
   JobState state = 2;
   string message = 3;
+  // Phase 4: every attempt at a remote part that has ended.
+  repeated AttemptReport attempts = 4;
+}
+
+// One attempt as the master saw it. Durations are measured on the master's
+// clock, except execution_ms, which the worker measured.
+message AttemptReport {
+  uint32 index = 1;
+  string worker_id = 2;
+  uint64 records = 3;
+  bool is_backup = 4;
+  // "completed", "overtaken" by the other attempt, or why it failed.
+  string outcome = 5;
+  // Computing time expected when the worker was chosen; 0 if not estimated.
+  double expected_ms = 6;
+  // Computing time; absent unless the attempt completed the part.
+  optional double execution_ms = 7;
+  // Until the worker had received and checked the input; absent if unknown.
+  optional double input_delivery_ms = 8;
+  // From the choice of the worker until the attempt ended.
+  double turnaround_ms = 9;
 }

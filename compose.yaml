@@ -1,0 +1,90 @@
+# Master, PostgreSQL and two simulated workers on one computer.
+#
+#   docker compose up --build --detach
+#   docker compose --profile monitoring up --detach     # with Prometheus
+#
+# Everything is published on 127.0.0.1 only. See docs/phase4-docker.md before
+# changing that: the services have neither encryption nor authentication.
+
+name: runtime-aware-scheduler
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: scheduler
+      POSTGRES_DB: scheduler
+      # Reachable from this Compose network and, below, from this computer only.
+      POSTGRES_PASSWORD: ${RAS_DB_PASSWORD:-scheduler-local-only}
+    ports:
+      - "127.0.0.1:${RAS_DB_PORT:-55432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: while initializing, the server listens on its socket only.
+      test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=scheduler"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  controller:
+    build:
+      context: .
+      target: controller
+    image: runtime-aware-scheduler/controller
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://scheduler:${RAS_DB_PASSWORD:-scheduler-local-only}@postgres:5432/scheduler
+      SCHEDULER_PREDICTOR: ${SCHEDULER_PREDICTOR:-heuristic}
+      ADAPTIVE_SCHEDULING: ${ADAPTIVE_SCHEDULING:-true}
+      SYNTHETIC_TASKS: ${SYNTHETIC_TASKS:-true}
+      ALLOW_BENCHMARK_POLICIES: ${ALLOW_BENCHMARK_POLICIES:-false}
+    ports:
+      - "${RAS_BIND:-127.0.0.1}:${RAS_CONTROL_PORT:-50060}:50060"
+      - "127.0.0.1:${RAS_METRICS_PORT:-9090}:9090"
+
+  worker-cpu:
+    build:
+      context: .
+      target: worker-agent
+    image: runtime-aware-scheduler/worker-agent
+    init: true
+    depends_on:
+      controller:
+        condition: service_healthy
+    environment:
+      MASTER_ADDR: http://controller:50060
+      WORKER_ID: docker-sim-cpu
+
+  worker-gpu:
+    image: runtime-aware-scheduler/worker-agent
+    init: true
+    depends_on:
+      controller:
+        condition: service_healthy
+      worker-cpu:
+        condition: service_started
+    environment:
+      MASTER_ADDR: http://controller:50060
+      WORKER_ID: docker-sim-gpu
+      WORKER_HAS_GPU: "true"
+      WORKER_GPU_MEMORY_MB: "8192"
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    depends_on:
+      controller:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${RAS_PROMETHEUS_PORT:-9091}:9090"
+    volumes:
+      - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+
+volumes:
+  postgres-data:
+  prometheus-data:

@@ -44,6 +44,18 @@ mod win32 {
         }
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct SystemPowerStatus {
+        /// 0: on battery, 1: plugged in, 255: unknown.
+        pub ac_line_status: u8,
+        pub battery_flag: u8,
+        pub battery_life_percent: u8,
+        pub system_status_flag: u8,
+        pub battery_life_time: u32,
+        pub battery_full_life_time: u32,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn GetSystemTimes(
@@ -53,7 +65,27 @@ mod win32 {
         ) -> i32;
 
         pub fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+
+        pub fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
     }
+}
+
+/// Whether this computer runs on battery, where Windows slows the CPU down.
+/// `None` if that is unknown.
+pub fn on_battery() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        let mut status = win32::SystemPowerStatus::default();
+        // SAFETY: the pointer is to a live, correctly laid out structure.
+        let succeeded = unsafe { win32::GetSystemPowerStatus(&mut status) } != 0;
+        match status.ac_line_status {
+            0 if succeeded => Some(true),
+            1 if succeeded => Some(false),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 /// Physical memory in MB as actually reported by the OS.

@@ -205,7 +205,7 @@ impl JobService for StubMaster {
         Ok(Response::new(JobReportAck {
             accepted: true,
             state: JobState::Completed as i32,
-            message: String::new(),
+            ..JobReportAck::default()
         }))
     }
 

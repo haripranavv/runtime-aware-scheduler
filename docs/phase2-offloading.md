@@ -308,6 +308,7 @@ and use the master's address in `MASTER_ADDR`. That setup is still to be validat
 | `OFFLOAD_MAX_REMOTE_WORKERS` | `8` | Most remote workers per job; `0` disables offloading |
 | `SUBTASK_TIMEOUT_SECONDS` | `10` | Shortest deadline; four times the estimated job duration is added. Also the longest wait for a worker busy with other work |
 | `SUBTASK_MAX_ATTEMPTS` | `3` | Attempts per subtask |
+| `ALLOW_BENCHMARK_POLICIES` | `false` | Lets a job choose its scheduling policy, see [the benchmarks](phase4-benchmarks.md) |
 | `SYNTHETIC_TASKS` | `true` | `false` stops the controller's own task generator |
 
 **Original worker**

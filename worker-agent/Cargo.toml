@@ -11,10 +11,12 @@ tonic.workspace = true
 tonic-prost.workspace = true
 prost.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 prometheus.workspace = true
 uuid.workspace = true
+chrono.workspace = true
 
 [build-dependencies]
 tonic-prost-build.workspace = true

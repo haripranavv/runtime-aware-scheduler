@@ -2968,11 +2968,13 @@ name = "worker-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "prometheus",
  "prost",
  "protoc-bin-vendored",
  "scheduler-core",
  "serde",
+ "serde_json",
  "tokio",
  "tonic",
  "tonic-prost",

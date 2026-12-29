@@ -94,6 +94,7 @@ impl Choice {
     }
 }
 
+/// The state of one learner. A benchmark may give a job its own.
 pub struct AdaptiveScheduler {
     pub config: AdaptiveConfig,
     metrics: Arc<ControllerMetrics>,
@@ -115,7 +116,25 @@ fn reported_link(telemetry: &NodeTelemetry) -> Link {
     }
 }
 
+impl std::fmt::Debug for AdaptiveScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdaptiveScheduler")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AdaptiveScheduler {
+    /// A learner with the same thresholds that knows nothing yet, or, if not
+    /// `enabled`, one that never adapts anything.
+    pub fn separate(&self, enabled: bool) -> Self {
+        let config = AdaptiveConfig {
+            enabled,
+            ..self.config
+        };
+        Self::new(config, Arc::clone(&self.metrics))
+    }
+
     pub fn new(config: AdaptiveConfig, metrics: Arc<ControllerMetrics>) -> Self {
         Self {
             config,

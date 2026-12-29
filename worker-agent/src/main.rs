@@ -3,6 +3,7 @@ pub mod worker {
 }
 
 mod active_tasks;
+mod benchmark;
 mod job_client;
 mod job_owner;
 mod master_client;
@@ -23,6 +24,7 @@ use std::{
 };
 
 use active_tasks::ActiveTaskGuard;
+use benchmark::Benchmark;
 use job_client::{MasterLink, SessionHandle};
 use job_owner::{JobOutcome, JobOwner, JobSpec, PartSource};
 use master_client::{
@@ -738,6 +740,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let benchmark = Benchmark::from_env()?;
+    if benchmark.is_some() && worker_kind != WorkerKind::Real {
+        return Err("BENCH_OUTPUT requires WORKER_KIND=real".into());
+    }
+
     let state = Arc::new(Mutex::new(WorkerState {
         profile,
         telemetry_source,
@@ -832,7 +839,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 channel: connect_channel(addr)?,
             };
             subtasks = Some(SubtaskExecutor::new(Arc::clone(&state), link.clone()));
-            if let Some(request) = job_request {
+            if let Some(benchmark) = benchmark {
+                let owner = JobOwner::new(Arc::clone(&state), link);
+                tokio::spawn(benchmark.run(owner, Arc::clone(&state)));
+            } else if let Some(request) = job_request {
                 let owner = JobOwner::new(Arc::clone(&state), link);
                 tokio::spawn(run_requested_job(owner, request));
             }
@@ -849,8 +859,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "MASTER_ADDR is not set; serving WorkerService without registering with a master."
             );
-            if job_request.is_some() {
-                eprintln!("WARNING: JOB_KIND is ignored because MASTER_ADDR is not set.");
+            if job_request.is_some() || benchmark.is_some() {
+                eprintln!(
+                    "WARNING: JOB_KIND or BENCH_OUTPUT is ignored because MASTER_ADDR is not set."
+                );
             }
         }
     }

@@ -144,13 +144,14 @@ impl JobService for JobApi {
                 accepted: true,
                 state: state as i32,
                 message: String::new(),
+                attempts: self.coordinator.ended_attempts(&report.job_id),
             })),
             Err(JobError::Conflict(message)) => {
                 eprintln!("[JOB] {}: report refused: {message}", report.job_id);
                 Ok(Response::new(JobReportAck {
                     accepted: false,
-                    state: 0,
                     message,
+                    ..JobReportAck::default()
                 }))
             }
             Err(error) => Err(error.into()),
