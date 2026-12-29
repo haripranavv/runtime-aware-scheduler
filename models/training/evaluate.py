@@ -26,7 +26,7 @@ def evaluate_model(cfg: TrainingConfig = TrainingConfig()) -> Dict[str, object]:
     if not CHECKPOINT_PATH.exists():
         raise FileNotFoundError(f"Checkpoint not found at {CHECKPOINT_PATH}. Run train.py first.")
 
-    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
     model_cfg = ckpt["config"]
 
     backbone = SchedulerMLP(

@@ -17,12 +17,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
+use scheduler_core::adaptive::{Replacement, Selection, WorkClass};
 use scheduler_core::offload::{
     Link, MAX_JOB_RECORDS, OffloadDecision, OffloadInput, OffloadPolicy, RECORD_BYTES,
     RemoteOption, SplitEstimate, decide,
 };
 use scheduler_core::scheduler::{
     ObjectivePredictor, RankingOutcome, WorkerCandidate, rank_workers_with_predictor_detailed,
+    rescore,
 };
 use scheduler_core::{SchedulingObjectives, TaskKind, WorkerKind, Workload};
 use tokio::sync::Notify;
@@ -30,12 +32,16 @@ use tokio::task::JoinSet;
 use tonic::Code;
 use uuid::Uuid;
 
+use crate::adaptive::{AdaptiveScheduler, Choice, added_cost_ms};
 use crate::channel_pool::ChannelPool;
 use crate::db::{DecisionRecordEvent, ExecutionCompletedEvent, PersistenceClient};
-use crate::jobs::{AfterFailure, Assignment, JobError, JobTable, NewJob, PendingAttempt, Verdict};
-use crate::metrics::ControllerMetrics;
+use crate::jobs::{
+    AfterFailure, Assignment, Expectation, JobError, JobTable, NewJob, PendingAttempt, PlanBasis,
+    Straggler, Verdict,
+};
+use crate::metrics::{ControllerMetrics, prediction_source_label};
 use crate::registry::{RegisteredWorker, WorkerRegistry};
-use crate::task_loop::{ModelIdentity, probe_worker};
+use crate::task_loop::{ModelIdentity, PROBE_TIMEOUT, ProbedWorker, is_fresh, probe_worker};
 use crate::worker::worker_service_client::WorkerServiceClient;
 use crate::worker::{
     CollectRequest, CollectResponse, JobDescriptor, JobKind, JobPlan, JobReport, JobState,
@@ -47,9 +53,9 @@ use crate::worker::{
 /// scheduler's heuristic allots one core-millisecond to 1,000 units, which is in
 /// the order of what 1,000,000 rounds take.
 const ROUNDS_PER_WORKLOAD_UNIT: u64 = 1_000;
+const TIMED_OUT: &str = "timeout";
 const MAX_ESTIMATED_LOCAL_MS: f64 = 24.0 * 3_600_000.0;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often a planned worker is asked before its silence costs it its part. One
 /// answer may be late because of load or a large transfer on the same link.
 const PLANNED_WORKER_PROBES: u32 = 2;
@@ -131,6 +137,7 @@ pub struct OffloadCoordinator {
     persistence: PersistenceClient,
     scheduler: SchedulerSetup,
     config: OffloadConfig,
+    adaptive: Arc<AdaptiveScheduler>,
     table: Mutex<JobTable>,
     /// Held while a worker is being chosen, so that two subtasks choosing at the
     /// same time see each other's assignment.
@@ -143,21 +150,16 @@ pub struct OffloadCoordinator {
 struct Probed {
     registered: RegisteredWorker,
     candidate: WorkerCandidate,
+    /// Its telemetry was not sampled before this.
+    sampled_after: Instant,
     rtt_ms: f64,
+    /// Its link as reported, but never better than observed.
+    link: Link,
     /// Tasks running on it at this moment, whoever sent them.
     active_tasks: u32,
 }
 
 impl Probed {
-    /// The link as reported, but never faster than what was just observed.
-    fn link(&self) -> Link {
-        let telemetry = &self.candidate.telemetry;
-        Link {
-            latency_ms: telemetry.network_latency_ms.max(self.rtt_ms / 2.0),
-            bandwidth_mbps: telemetry.network_bandwidth_mbps,
-        }
-    }
-
     /// Whether a core is free. `occupied` also counts assignments that are still
     /// on their way to the worker.
     fn has_free_core(&self, occupied: &HashMap<String, u32>) -> bool {
@@ -165,6 +167,23 @@ impl Probed {
         let occupied = occupied.get(&profile.worker_id).copied().unwrap_or(0);
         self.active_tasks.max(occupied) < profile.cpu_cores
     }
+}
+
+/// What one part is expected to take on a particular worker.
+#[derive(Debug, Clone, Copy)]
+struct PartCost {
+    execution_ms: f64,
+    /// Including latency and the transfer of input and result.
+    total_ms: f64,
+}
+
+/// Why a worker is bound to a subtask, as recorded with the decision.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Role {
+    /// Takes the pending subtask.
+    Main(&'static str),
+    /// Runs alongside the straggling assignment with this id.
+    Backup(Uuid),
 }
 
 /// What is to happen with a pending subtask.
@@ -179,11 +198,41 @@ enum Placement {
     Settled,
 }
 
+/// Outcome of reviewing a planned placement.
+enum Reviewed {
+    /// Choose among these, for the stated reason.
+    Take(Vec<Probed>, &'static str),
+    /// Have the origin compute the part.
+    Return,
+    /// The planned worker's telemetry expired meanwhile; ask it again.
+    Expired,
+}
+
+/// Leave out workers whose telemetry is too old by now. Samples age while other
+/// workers are awaited, so this comes right before every ranking.
+fn retain_fresh(probed: &mut Vec<Probed>) {
+    let now = Instant::now();
+    probed.retain(|p| is_fresh(p.sampled_after, now));
+}
+
 /// Why a worker did not take an assignment.
 enum Refusal {
     /// It has no free core; nothing is wrong with it.
     Busy(String),
     Failed(String),
+}
+
+/// Duration of hashing work on an imaginary machine that computes a million rounds
+/// per millisecond. Unlike the scheduler's estimates it is strictly proportional
+/// to the work, so parts and jobs of any size can be compared through it.
+fn nominal_ms(records: u64, rounds: u32) -> f64 {
+    records as f64 * f64::from(rounds) / 1e6
+}
+
+/// Time a payload spends on the way to a worker and its result on the way back.
+fn round_trip_ms(origin: Link, worker: Link, bytes: f64) -> f64 {
+    2.0 * (origin.latency_ms + worker.latency_ms)
+        + 2.0 * (origin.transfer_ms(bytes) + worker.transfer_ms(bytes))
 }
 
 /// Describe hashing work in the scheduler's terms.
@@ -239,6 +288,7 @@ impl OffloadCoordinator {
         persistence: PersistenceClient,
         scheduler: SchedulerSetup,
         config: OffloadConfig,
+        adaptive: Arc<AdaptiveScheduler>,
     ) -> Self {
         Self {
             registry,
@@ -248,6 +298,7 @@ impl OffloadCoordinator {
             scheduler,
             table: Mutex::new(JobTable::new(config.max_attempts)),
             config,
+            adaptive,
             choosing: tokio::sync::Mutex::new(()),
             slot_freed: Notify::new(),
         }
@@ -270,26 +321,34 @@ impl OffloadCoordinator {
             let channels = Arc::clone(&self.channels);
             probes.spawn(tokio::time::timeout(PROBE_TIMEOUT, async move {
                 let started = Instant::now();
-                let candidate = probe_worker(&channels, &registered).await?;
+                let ProbedWorker {
+                    candidate,
+                    sampled_after,
+                } = probe_worker(&channels, &registered).await?;
                 let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
                 // Telemetry is sampled once a second; whether a core is free has
                 // to be known as of now.
                 let active_tasks = active_tasks(&channels, &registered).await?;
-                Some(Probed {
-                    registered,
-                    candidate,
-                    rtt_ms,
-                    active_tasks,
-                })
+                Some((registered, candidate, sampled_after, rtt_ms, active_tasks))
             }));
         }
 
         let mut answered = Vec::new();
         while let Some(joined) = probes.join_next().await {
-            if let Ok(Ok(Some(probed))) = joined {
-                answered.push(probed);
+            if let Ok(Ok(Some((registered, candidate, sampled_after, rtt_ms, active_tasks)))) =
+                joined
+            {
+                answered.push(Probed {
+                    link: self.adaptive.observe_link(&candidate.telemetry, rtt_ms),
+                    registered,
+                    candidate,
+                    sampled_after,
+                    rtt_ms,
+                    active_tasks,
+                });
             }
         }
+        retain_fresh(&mut answered);
         // Completion order is random; ranking ties must not be.
         answered.sort_by(|a, b| {
             a.registered
@@ -342,11 +401,11 @@ impl OffloadCoordinator {
             return Ok(plan);
         }
 
-        let (plan, planned_workers) = if descriptor.partitionable {
+        let (plan, planned_workers, basis) = if descriptor.partitionable {
             self.plan(origin, &descriptor).await
         } else {
             let plan = local_plan(&descriptor, "not_partitionable", None);
-            (plan, Vec::new())
+            (plan, Vec::new(), PlanBasis::default())
         };
         let allocation: Vec<_> = planned_workers
             .iter()
@@ -364,6 +423,7 @@ impl OffloadCoordinator {
                 rounds: descriptor.rounds,
                 plan,
                 planned_workers,
+                basis,
                 idle_limit,
             },
             Instant::now(),
@@ -388,14 +448,17 @@ impl OffloadCoordinator {
         Ok(plan)
     }
 
-    /// The plan for a partitionable job, and the worker each of its remote parts
-    /// was sized for.
+    /// The plan for a partitionable job, the worker each of its remote parts was
+    /// sized for, and what the plan assumes.
     async fn plan(
         &self,
         origin: RegisteredWorker,
         descriptor: &JobDescriptor,
-    ) -> (JobPlan, Vec<String>) {
-        let local_plan = |reason, rejected| (local_plan(descriptor, reason, rejected), Vec::new());
+    ) -> (JobPlan, Vec<String>, PlanBasis) {
+        let local_plan = |reason, rejected| {
+            let plan = local_plan(descriptor, reason, rejected);
+            (plan, Vec::new(), PlanBasis::default())
+        };
         let origin_id = origin.profile.worker_id.clone();
         let mut workers = self
             .real_workers_except(std::slice::from_ref(&origin_id))
@@ -426,14 +489,16 @@ impl OffloadCoordinator {
 
         // The scheduler's estimates are only meaningful relative to one another.
         // The origin's timed sample anchors them to this workload.
+        // What was measured on a remote worker corrects them further.
         let scale = descriptor.estimated_local_ms / local.execution_time_ms;
+        let nominal = nominal_ms(descriptor.records, descriptor.rounds);
         for estimate in &ranking.estimates {
             let probe = probed
                 .iter()
                 .find(|p| p.registered.profile.worker_id == estimate.worker_id);
             println!(
-                "[JOB] {} candidate {}: whole job {:.0} ms, {:.1} J (estimates) at cpu={:.2} \
-                 rtt={:.1}ms score={:.4}",
+                "[JOB] {} candidate {}: whole job {:.0} ms, {:.1} J (estimates before feedback) at cpu={:.2} \
+                 rtt={:.1}ms score={:.4} predictor={}",
                 descriptor.job_id,
                 estimate.worker_id,
                 estimate.execution_time_ms * scale,
@@ -441,6 +506,7 @@ impl OffloadCoordinator {
                 probe.map_or(0.0, |p| p.candidate.telemetry.cpu_utilization),
                 probe.map_or(0.0, |p| p.rtt_ms),
                 estimate.total_score,
+                prediction_source_label(ranking.source),
             );
         }
 
@@ -452,10 +518,23 @@ impl OffloadCoordinator {
                 let probe = probed
                     .iter()
                     .find(|p| p.registered.profile.worker_id == e.worker_id)?;
+                let prior_ms = e.execution_time_ms * scale;
+                let execution_time_ms = self.adaptive.predict_offloaded(
+                    &e.worker_id,
+                    nominal,
+                    prior_ms,
+                    probe.candidate.telemetry.cpu_utilization,
+                );
                 let option = RemoteOption {
-                    execution_time_ms: e.execution_time_ms * scale,
-                    energy_joules: e.energy_joules * scale,
-                    link: probe.link(),
+                    execution_time_ms,
+                    // Energy is the product of time and an assumed power.
+                    energy_joules: e.energy_joules
+                        * if prior_ms > 0.0 {
+                            scale * execution_time_ms / prior_ms
+                        } else {
+                            scale
+                        },
+                    link: probe.link,
                 };
                 Some((e.worker_id.clone(), option))
             })
@@ -464,7 +543,7 @@ impl OffloadCoordinator {
             records: descriptor.records,
             local_time_ms: descriptor.estimated_local_ms,
             local_energy_joules: local.energy_joules * scale,
-            origin_link: origin_probe.link(),
+            origin_link: origin_probe.link,
             remotes,
         };
 
@@ -484,12 +563,28 @@ impl OffloadCoordinator {
                     .iter()
                     .map(|index| remote_ids[*index].clone())
                     .collect();
-                (plan, workers)
+                let part_ms = split.remote_workers.iter().zip(&split.remote_records);
+                let part_ms = part_ms
+                    .map(|(index, records)| {
+                        let remote = &input.remotes[*index];
+                        let share = *records as f64 / input.records as f64;
+                        let bytes = (records * RECORD_BYTES) as f64;
+                        remote.execution_time_ms * share
+                            + round_trip_ms(input.origin_link, remote.link, bytes)
+                    })
+                    .collect();
+                let basis = PlanBasis {
+                    scale,
+                    source: Some(ranking.source),
+                    origin_link: Some(input.origin_link),
+                    part_ms,
+                };
+                (plan, workers, basis)
             }
             OffloadDecision::Local { reason, rejected } => {
-                let (mut plan, workers) = local_plan(reason.as_str(), rejected.as_ref());
-                plan.estimated_local_energy_joules = input.local_energy_joules;
-                (plan, workers)
+                let mut local = local_plan(reason.as_str(), rejected.as_ref());
+                local.0.estimated_local_energy_joules = input.local_energy_joules;
+                local
             }
         }
     }
@@ -560,8 +655,9 @@ impl OffloadCoordinator {
                 .await
             {
                 Ok(()) => {
+                    let now = Instant::now();
                     self.table()
-                        .confirm_assignment(job_id, index, assignment.id);
+                        .confirm_assignment(job_id, index, assignment.id, now);
                     return;
                 }
                 // Something else took the core in the meantime.
@@ -594,6 +690,9 @@ impl OffloadCoordinator {
     /// repeatedly silent, has failed this subtask, or stays busy with other work for too long
     /// (`may_wait` is false) does the scheduler choose among the others. Without
     /// any, the subtask goes back to its origin.
+    ///
+    /// When the planned worker is ready, the part is reviewed once more: see
+    /// [`Self::review`].
     async fn place(&self, job_id: &str, index: u32, may_wait: bool) -> Placement {
         let _turn = self.choosing.lock().await;
         let Some(attempt) = self.table().pending_attempt(job_id, index) else {
@@ -613,7 +712,19 @@ impl OffloadCoordinator {
                 match found.await {
                     Ok(free) if free.is_empty() => continue,
                     Ok(free) => {
-                        if let Some(placement) = self.bind(job_id, index, &attempt, free) {
+                        let (free, role) = match self.review(&attempt, free, &workers).await {
+                            Reviewed::Take(free, reason) => (free, Role::Main(reason)),
+                            Reviewed::Expired => continue,
+                            Reviewed::Return => {
+                                println!(
+                                    "[SUBTASK] {} returned to its origin: conditions changed",
+                                    attempt.subtask_id
+                                );
+                                self.table().give_up(job_id, index, "no_longer_beneficial");
+                                return Placement::Settled;
+                            }
+                        };
+                        if let Some(placement) = self.bind(job_id, index, &attempt, free, role) {
                             return placement;
                         }
                         break;
@@ -633,7 +744,8 @@ impl OffloadCoordinator {
             match self.look_for_free_core(group, &attempt).await {
                 Ok(free) if free.is_empty() => {}
                 Ok(free) => {
-                    if let Some(placement) = self.bind(job_id, index, &attempt, free) {
+                    let role = Role::Main(Selection::BestScore.as_str());
+                    if let Some(placement) = self.bind(job_id, index, &attempt, free, role) {
                         return placement;
                     }
                 }
@@ -650,6 +762,105 @@ impl OffloadCoordinator {
         );
         self.table().give_up(job_id, index, "no_eligible_worker");
         Placement::Settled
+    }
+
+    /// Decide whether a part still belongs on its planned worker, given current
+    /// telemetry, network conditions and feedback.
+    ///
+    /// The plan stands unless this worker got much slower than planned. Then the
+    /// part goes to a clearly better worker, or back to the origin if that would
+    /// be done with it sooner. A part is placed once, so it cannot move back and
+    /// forth.
+    async fn review(
+        &self,
+        attempt: &PendingAttempt,
+        mut planned: Vec<Probed>,
+        others: &[RegisteredWorker],
+    ) -> Reviewed {
+        const PLANNED: &str = "planned";
+        let policy = self.adaptive.config.replan;
+        let cost_now = self
+            .part_costs(attempt, &planned)
+            .and_then(|costs| costs.values().next().copied());
+        let Some(now) = cost_now.filter(|cost| {
+            self.adaptive.config.enabled && policy.is_degraded(attempt.planned_ms, cost.total_ms)
+        }) else {
+            return Reviewed::Take(planned, PLANNED);
+        };
+
+        let mut others = self
+            .look_for_free_core(others.to_vec(), attempt)
+            .await
+            .unwrap_or_default();
+        retain_fresh(&mut planned);
+        if planned.is_empty() {
+            return Reviewed::Expired;
+        }
+        let costs = self.part_costs(attempt, &others).unwrap_or_default();
+        let best = costs
+            .iter()
+            .min_by(|a, b| a.1.total_ms.total_cmp(&b.1.total_ms));
+        let best_ms = best.map(|(_, cost)| cost.total_ms);
+        let decision = policy.decide(now.total_ms, best_ms, attempt.origin_ms);
+        let (outcome, reviewed) = match (decision, best) {
+            (Replacement::Move, Some((best, _))) => {
+                others.retain(|p| p.registered.profile.worker_id == *best);
+                ("moved", Reviewed::Take(others, "replanned"))
+            }
+            (Replacement::Return, _) => ("returned", Reviewed::Return),
+            _ => ("kept", Reviewed::Take(planned, PLANNED)),
+        };
+        self.metrics.record_placement_review(outcome);
+        println!(
+            "[SUBTASK] {} reviewed: {} planned {:.0} ms, now {:.0} ms; best other {:.0} ms, \
+             origin {:.0} ms (estimates): {outcome}",
+            attempt.subtask_id,
+            attempt.planned_worker,
+            attempt.planned_ms,
+            now.total_ms,
+            best_ms.unwrap_or(f64::NAN),
+            attempt.origin_ms,
+        );
+        reviewed
+    }
+
+    /// What a part would take on each of `workers`, calculated like the plan but
+    /// from current conditions. `None` if that would not be comparable.
+    fn part_costs(
+        &self,
+        attempt: &PendingAttempt,
+        workers: &[Probed],
+    ) -> Option<HashMap<String, PartCost>> {
+        let origin_link = attempt.origin_link?;
+        let candidates: Vec<_> = workers.iter().map(|p| p.candidate.clone()).collect();
+        // The plan's scale holds for the whole job; the model is not linear.
+        let whole = hash_workload(&attempt.subtask_id, attempt.job_records, attempt.rounds);
+        let ranking = self.rank(&candidates, &whole).ok()?;
+        if Some(ranking.source) != attempt.source {
+            return None;
+        }
+        let share = attempt.records as f64 / attempt.job_records as f64;
+        let bytes = (attempt.records * RECORD_BYTES) as f64;
+        let costs = ranking.estimates.into_iter().filter_map(|estimate| {
+            let worker = workers
+                .iter()
+                .find(|p| p.registered.profile.worker_id == estimate.worker_id)?;
+            let execution_ms = self.adaptive.predict_offloaded(
+                &estimate.worker_id,
+                nominal_ms(attempt.records, attempt.rounds),
+                estimate.execution_time_ms * attempt.scale * share,
+                worker.candidate.telemetry.cpu_utilization,
+            );
+            let total_ms = execution_ms + round_trip_ms(origin_link, worker.link, bytes);
+            Some((
+                estimate.worker_id,
+                PartCost {
+                    execution_ms,
+                    total_ms,
+                },
+            ))
+        });
+        Some(costs.collect())
     }
 
     /// Those of `workers` that answer and have a free core. If all that answer
@@ -682,22 +893,83 @@ impl OffloadCoordinator {
         }
     }
 
-    /// Bind a pending subtask to the best of `workers`, as ranked by the
-    /// scheduler. Returns `None` if it finds none of them suitable.
+    /// Correct the ranking of workers for a part by what the part is expected to
+    /// take on each of them.
+    fn adjust(
+        &self,
+        predicted: RankingOutcome,
+        costs: Option<&HashMap<String, PartCost>>,
+        workers: &[Probed],
+        bytes: f64,
+    ) -> Choice {
+        let before = predicted.estimates.clone();
+        let Some(costs) = costs.filter(|_| self.adaptive.config.enabled) else {
+            return Choice::new(&before, predicted, Selection::BestScore);
+        };
+        let mut estimates = predicted.estimates;
+        for estimate in &mut estimates {
+            if let Some(cost) = costs.get(&estimate.worker_id)
+                && estimate.execution_time_ms > 0.0
+            {
+                // Energy is the product of time and an assumed power.
+                estimate.energy_joules *= cost.execution_ms / estimate.execution_time_ms;
+                estimate.execution_time_ms = cost.execution_ms;
+            }
+            let mut workers = workers.iter();
+            if let Some(worker) =
+                workers.find(|p| p.registered.profile.worker_id == estimate.worker_id)
+            {
+                let telemetry = &worker.candidate.telemetry;
+                let reported = Link {
+                    latency_ms: telemetry.network_latency_ms,
+                    bandwidth_mbps: telemetry.network_bandwidth_mbps,
+                };
+                estimate.network_overhead_ms += added_cost_ms(reported, worker.link, bytes);
+            }
+        }
+        let outcome = RankingOutcome {
+            estimates: rescore(estimates, self.scheduler.objectives),
+            source: predicted.source,
+            fallback_reason: predicted.fallback_reason,
+        };
+        Choice::new(&before, outcome, Selection::BestScore)
+    }
+
+    /// Bind a subtask to the best of `workers`, as ranked by the scheduler.
+    /// Returns `None` if it finds none of them suitable, or none with telemetry that
+    /// is still fresh.
     fn bind(
         &self,
         job_id: &str,
         index: u32,
         attempt: &PendingAttempt,
-        workers: Vec<Probed>,
+        mut workers: Vec<Probed>,
+        role: Role,
     ) -> Option<Placement> {
+        retain_fresh(&mut workers);
         let candidates: Vec<_> = workers.iter().map(|p| p.candidate.clone()).collect();
         let workload = hash_workload(&attempt.subtask_id, attempt.records, attempt.rounds);
         let started = Instant::now();
-        let ranking = self.rank(&candidates, &workload).ok()?;
+        let predicted = self.rank(&candidates, &workload).ok()?;
+        let costs = self.part_costs(attempt, &workers);
+        let bytes = workload.input_size_bytes as f64;
+        let Choice {
+            outcome: ranking,
+            predicted,
+            ..
+        } = self.adjust(predicted, costs.as_ref(), &workers, bytes);
         let decision_seconds = started.elapsed().as_secs_f64();
 
         let best = &ranking.estimates.first()?.worker_id;
+        let cost = costs.as_ref().and_then(|costs| costs.get(best));
+        let expectation = Expectation {
+            nominal_ms: nominal_ms(attempt.records, attempt.rounds),
+            expected_ms: cost.map_or(0.0, |cost| cost.execution_ms),
+            cpu_utilization: candidates
+                .iter()
+                .find(|c| c.profile.worker_id == *best)
+                .map_or(0.0, |c| c.telemetry.cpu_utilization),
+        };
         let worker = workers
             .into_iter()
             .map(|p| p.registered)
@@ -715,19 +987,35 @@ impl OffloadCoordinator {
             workload: workload.clone(),
             submitted_at: attempt.submitted_at,
             deadline: Instant::now() + timeout,
+            expectation,
+            confirmed_at: None,
+            is_backup: matches!(role, Role::Backup(_)),
         };
-        if !self
-            .table()
-            .begin_assignment(job_id, index, assignment.clone())
-        {
+        let (begun, selection_reason) = {
+            let mut table = self.table();
+            let assignment = assignment.clone();
+            match role {
+                Role::Main(reason) => (table.begin_assignment(job_id, index, assignment), reason),
+                Role::Backup(straggler) => (
+                    table.begin_backup(job_id, index, straggler, assignment),
+                    "backup",
+                ),
+            }
+        };
+        if !begun {
             return Some(Placement::Settled);
         }
 
+        println!(
+            "[SUBTASK] {} ranked by predictor: {}",
+            attempt.subtask_id,
+            prediction_source_label(ranking.source)
+        );
         self.metrics
             .record_subtask_assigned(&worker.profile.worker_id);
         self.metrics.record_scheduling_decision(
             workload.task_kind,
-            &ranking.estimates[0],
+            &predicted[0],
             ranking.source,
             ranking.fallback_reason,
             decision_seconds,
@@ -739,7 +1027,9 @@ impl OffloadCoordinator {
             submitted_at: attempt.submitted_at,
             decided_at: Utc::now(),
             candidates,
+            predicted,
             rankings: ranking.estimates,
+            selection_reason,
             prediction_source: ranking.source,
             fallback_reason: ranking.fallback_reason,
             model_artifact_path: model.map(|m| m.artifact_path.clone()),
@@ -781,6 +1071,7 @@ impl OffloadCoordinator {
         };
 
         let mut client = WorkerServiceClient::new(channel);
+        let started = Instant::now();
         match tokio::time::timeout(ASSIGN_TIMEOUT, client.assign_subtask(call)).await {
             Err(_) => Err(Refusal::Failed("the worker did not confirm in time".into())),
             Ok(Err(status)) if status.code() == Code::ResourceExhausted => {
@@ -790,6 +1081,12 @@ impl OffloadCoordinator {
             Ok(Ok(ack)) => {
                 let ack = ack.into_inner();
                 if ack.accepted {
+                    // The worker has received and checked the whole input.
+                    self.adaptive.observe_transfer(
+                        worker_id,
+                        attempt.input.len(),
+                        started.elapsed(),
+                    );
                     Ok(())
                 } else {
                     Err(Refusal::Failed(ack.message))
@@ -805,18 +1102,18 @@ impl OffloadCoordinator {
         let released = self
             .table()
             .release_assignment(job_id, index, assignment_id);
-        let Some(assignment) = released else {
+        let Some((assignment, released_to_pending)) = released else {
             return false;
         };
         let worker_id = assignment.worker.worker_id.clone();
         println!(
-            "[SUBTASK] {} waits for {worker_id}: {detail}",
+            "[SUBTASK] {} not taken by {worker_id}: {detail}",
             assignment.workload.task_id
         );
         self.metrics
             .record_subtask_attempt_failed(&worker_id, REASON);
         self.record_execution(assignment, None, format!("{REASON}: {detail}"));
-        true
+        released_to_pending
     }
 
     /// Record a failed attempt. Returns whether the subtask should be tried on
@@ -832,9 +1129,14 @@ impl OffloadCoordinator {
         let next = self
             .table()
             .fail_attempt(job_id, index, assignment_id, reason);
+        let is_covered = matches!(next, AfterFailure::Covered(_));
         let (assignment, retry) = match next {
             AfterFailure::NotCurrent => return false,
             AfterFailure::Retry(assignment) => (assignment, true),
+            AfterFailure::Covered(assignment) => {
+                self.metrics.record_backup("survivor_continues");
+                (assignment, false)
+            }
             AfterFailure::Exhausted(assignment) => (assignment, false),
         };
         self.slot_freed.notify_waiters();
@@ -843,7 +1145,9 @@ impl OffloadCoordinator {
         eprintln!(
             "[SUBTASK] {} failed on {worker_id}: {reason} ({detail}); {}",
             assignment.workload.task_id,
-            if retry {
+            if is_covered {
+                "its other attempt continues"
+            } else if retry {
                 "looking for another worker"
             } else {
                 "no attempts left, returned to its origin"
@@ -851,8 +1155,128 @@ impl OffloadCoordinator {
         );
         self.metrics
             .record_subtask_attempt_failed(&worker_id, reason);
+        if reason == TIMED_OUT {
+            self.learn_from_overdue(&assignment);
+        }
         self.record_execution(assignment, None, format!("{reason}: {detail}"));
         retry
+    }
+
+    /// Learn from an attempt that was given up while it was running. Its duration
+    /// is unknown, but was at least the time that has passed.
+    fn learn_from_overdue(&self, assignment: &Assignment) {
+        let expected = assignment.expectation;
+        let Some(confirmed_at) = assignment.confirmed_at else {
+            return;
+        };
+        let elapsed_ms = confirmed_at.elapsed().as_secs_f64() * 1000.0;
+        if elapsed_ms > expected.expected_ms {
+            self.adaptive.observe_execution(
+                &assignment.worker.worker_id,
+                WorkClass::Offload,
+                expected.nominal_ms,
+                elapsed_ms,
+                expected.cpu_utilization,
+            );
+        }
+    }
+
+    /// Learn from a verified result, and record how good the estimate was.
+    fn learn_from_result(&self, assignment: &Assignment, actual_ms: f64) {
+        let expected = assignment.expectation;
+        self.metrics.record_prediction_ratio(
+            "subtask",
+            "adjusted",
+            expected.expected_ms,
+            actual_ms,
+        );
+        self.adaptive.observe_execution(
+            &assignment.worker.worker_id,
+            WorkClass::Offload,
+            expected.nominal_ms,
+            actual_ms,
+            expected.cpu_utilization,
+        );
+    }
+
+    /// Start a second attempt for a straggler on another worker, if one has a
+    /// free core and can be expected to need less time than has already passed.
+    /// The straggler continues; the first valid result wins.
+    async fn back_up(self: Arc<Self>, straggler: Straggler) {
+        let Straggler {
+            job_id,
+            index,
+            assignment_id,
+            worker_id,
+            elapsed,
+            is_new,
+        } = straggler;
+        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+        if is_new {
+            self.metrics.record_straggler(&worker_id);
+            println!(
+                "[SUBTASK] {job_id} part {index} is straggling on {worker_id}: {elapsed_ms:.0} ms so far"
+            );
+        }
+
+        let bound = {
+            let _turn = self.choosing.lock().await;
+            let described = self.table().backup_attempt(&job_id, index, assignment_id);
+            let Some(attempt) = described else {
+                return;
+            };
+            let mut excluded = attempt.tried.clone();
+            excluded.push(attempt.origin_id.clone());
+            let workers = self.real_workers_except(&excluded).await;
+            let mut free = self
+                .look_for_free_core(workers, &attempt)
+                .await
+                .unwrap_or_default();
+            let costs = self.part_costs(&attempt, &free).unwrap_or_default();
+            free.retain(|p| {
+                let cost = costs.get(&p.registered.profile.worker_id);
+                cost.is_some_and(|cost| cost.total_ms < elapsed_ms)
+            });
+            if free.is_empty() {
+                if is_new {
+                    self.metrics.record_backup("no_suitable_worker");
+                }
+                return;
+            }
+            self.bind(&job_id, index, &attempt, free, Role::Backup(assignment_id))
+        };
+        let Some(Placement::Assign(chosen)) = bound else {
+            return;
+        };
+        let (attempt, assignment, uri) = *chosen;
+        self.metrics.record_backup("started");
+        println!(
+            "[SUBTASK] {} also assigned to {} as a backup",
+            attempt.subtask_id, assignment.worker.worker_id
+        );
+        match self
+            .send_assignment(&job_id, &attempt, &assignment, &uri)
+            .await
+        {
+            Ok(()) => {
+                let now = Instant::now();
+                self.table()
+                    .confirm_assignment(&job_id, index, assignment.id, now);
+            }
+            // The straggler may have failed meanwhile. Then the subtask is pending
+            // again and nobody else is looking for a worker.
+            Err(Refusal::Busy(detail)) => {
+                if self.worker_was_busy(&job_id, index, assignment.id, &detail) {
+                    self.spawn_assignment(job_id, index);
+                }
+            }
+            Err(Refusal::Failed(detail)) => {
+                let reason = "assignment_failed";
+                if self.attempt_failed(&job_id, index, assignment.id, reason, &detail) {
+                    self.spawn_assignment(job_id, index);
+                }
+            }
+        }
     }
 
     /// Persist how an attempt ended. `measured` is absent for a failure.
@@ -901,13 +1325,30 @@ impl OffloadCoordinator {
         };
 
         let (label, outcome) = match verdict {
-            Verdict::Accepted(assignment) => {
+            Verdict::Accepted {
+                assignment,
+                overtaken,
+            } => {
                 self.slot_freed.notify_waiters();
+                self.learn_from_result(&assignment, measured.0);
+                if let Some(overtaken) = overtaken {
+                    let backup_won = assignment.is_backup;
+                    self.metrics.record_backup(if backup_won {
+                        "backup_won"
+                    } else {
+                        "original_won"
+                    });
+                    if backup_won {
+                        self.learn_from_overdue(&overtaken);
+                    }
+                    let detail = format!("overtaken: {worker_id} delivered first");
+                    self.record_execution(*overtaken, None, detail);
+                }
                 println!(
                     "[SUBTASK] {subtask_id} completed by {worker_id} in {:.1} ms",
                     measured.0
                 );
-                self.record_execution(assignment, Some(measured), message);
+                self.record_execution(*assignment, Some(measured), message);
                 ("accepted", Ok(ResultDisposition::Accepted))
             }
             Verdict::AttemptFailed {
@@ -1029,12 +1470,20 @@ impl OffloadCoordinator {
             let (reason, detail) = if !live.contains(&holder) {
                 ("worker_lost", "its session ended")
             } else if now >= assignment.deadline {
-                ("timeout", "no result before the deadline")
+                (TIMED_OUT, "no result before the deadline")
             } else {
                 continue;
             };
             if self.attempt_failed(&job_id, index, assignment.id, reason, detail) {
                 self.spawn_assignment(job_id, index);
+            }
+        }
+
+        if self.adaptive.config.enabled {
+            let policy = self.adaptive.config.straggler;
+            let stragglers = self.table().stragglers(&policy, now);
+            for straggler in stragglers {
+                tokio::spawn(Arc::clone(self).back_up(straggler));
             }
         }
 

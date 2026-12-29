@@ -149,6 +149,15 @@ impl WorkerMetrics {
             .set(f64::from(telemetry.queue_length));
     }
 
+    /// There is no fresh telemetry, so the utilization gauges are left alone.
+    pub fn mark_unavailable(&self, worker_kind: WorkerKind, worker_id: &str, active_tasks: u32) {
+        let labels = [worker_id, worker_kind_label(worker_kind)];
+        self.available.with_label_values(&labels).set(0.0);
+        self.active_tasks
+            .with_label_values(&labels)
+            .set(f64::from(active_tasks));
+    }
+
     pub fn record_execution(
         &self,
         worker_id: &str,

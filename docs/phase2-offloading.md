@@ -67,8 +67,8 @@ The job description contains no input data. A job that stays local transfers non
 1. The origin times short samples of the job for 0.15 s and extrapolates
    `estimated_local_ms` from the fastest.
 2. The master reads fresh telemetry from the origin and all live real workers.
-3. The existing scheduler ranks them, using the ONNX model or its heuristic
-   fallback, with the existing weights (0.8 time, 0.1 energy, 0.1 network). Its
+3. The existing scheduler ranks them, using the heuristic or, if configured, the
+   ONNX model, with the existing weights (0.8 time, 0.1 energy, 0.1 network). Its
    time and energy estimates are scaled so that the origin's estimate equals the
    origin's own sample.
 4. For the best 1, 2, ... workers, the master calculates the split with which all
@@ -103,6 +103,10 @@ the plan states why:
 | `origin_unreachable`, `origin_not_rankable`, `unusable_estimate` | No reliable comparison was possible |
 
 ### Placing the parts
+
+Since Phase 3, a placement is also reviewed when conditions have deteriorated, and a
+straggling part is given a backup. See
+[adaptive scheduling](phase3-adaptive-scheduling.md). The rules below still apply.
 
 Each part is sized for one particular worker, and the estimates hold only if it runs
 there. The master therefore remembers that worker and gives it the part:

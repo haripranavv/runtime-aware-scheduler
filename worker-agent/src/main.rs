@@ -19,7 +19,7 @@ use std::{
     env,
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use active_tasks::ActiveTaskGuard;
@@ -33,7 +33,8 @@ use metrics::WorkerMetrics;
 use real_executor::execute_real_workload;
 use scheduler_core::offload::MAX_JOB_RECORDS;
 use scheduler_core::{
-    NodeProfile, NodeTelemetry, TaskKind, WorkerKind, Workload, scheduler::estimate_execution_time,
+    MAX_TELEMETRY_AGE, NodeProfile, NodeTelemetry, TaskKind, WorkerKind, Workload,
+    scheduler::estimate_execution_time,
 };
 use simulator::SimulatedWorker;
 use subtask_executor::SubtaskExecutor;
@@ -79,34 +80,98 @@ enum TelemetrySource {
 }
 
 impl TelemetrySource {
-    fn sample(&mut self, available: bool, active_tasks: u32) -> NodeTelemetry {
+    /// Read the current values, or say which of them could not be read.
+    fn sample(
+        &mut self,
+        available: bool,
+        active_tasks: u32,
+    ) -> Result<NodeTelemetry, &'static str> {
         match self {
             Self::Simulated(sim) => {
                 let mut t = sim.sample();
                 t.available = available;
-                t
+                Ok(t)
             }
             Self::Real(win) => win.sample(available, active_tasks),
         }
     }
 }
 
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+struct TelemetrySample {
+    telemetry: NodeTelemetry,
+    /// Taken before the first value was read, so the age is never understated.
+    started_at: Instant,
+}
+
 struct WorkerState {
     profile: NodeProfile,
     telemetry_source: TelemetrySource,
-    latest_telemetry: NodeTelemetry,
+    /// The last sample that succeeded, however old. `None` until there is one.
+    latest_sample: Option<TelemetrySample>,
     metrics: Arc<WorkerMetrics>,
     available: bool,
     active_tasks: u32,
 }
 
 impl WorkerState {
+    /// Take a new sample. If that fails, the previous one stays and keeps aging.
+    fn refresh_telemetry(&mut self) -> Result<(), &'static str> {
+        let started_at = Instant::now();
+        let sampled = self
+            .telemetry_source
+            .sample(self.available, self.active_tasks);
+        let result = sampled.map(|telemetry| {
+            self.latest_sample = Some(TelemetrySample {
+                telemetry,
+                started_at,
+            });
+        });
+        self.publish_metrics();
+        result
+    }
+
+    /// The latest sample and its age, unless it is too old to be used.
+    fn fresh_telemetry(&self) -> Option<(&NodeTelemetry, Duration)> {
+        let sample = self.latest_sample.as_ref()?;
+        let age = sample.started_at.elapsed();
+        (age <= MAX_TELEMETRY_AGE).then_some((&sample.telemetry, age))
+    }
+
+    /// Power to assume for the energy estimate of finished work. Without any
+    /// sample that is the idle power, a lower bound.
+    fn assumed_power_watts(&self) -> f64 {
+        self.latest_sample
+            .as_ref()
+            .map_or(self.profile.idle_power_watts, |s| {
+                s.telemetry.estimated_power_watts
+            })
+    }
+
+    /// What the master is told. Without fresh telemetry the worker keeps its
+    /// lease, but is not available for work.
+    fn runtime_snapshot(&self) -> WorkerRuntimeSnapshot {
+        let telemetry = self.fresh_telemetry().map(|(t, _)| t.clone());
+        WorkerRuntimeSnapshot {
+            available: self.available && telemetry.is_some(),
+            telemetry,
+            active_tasks: self.active_tasks,
+        }
+    }
+
     fn publish_metrics(&self) {
-        self.metrics.update_telemetry(
-            self.profile.worker_kind,
-            &self.latest_telemetry,
-            self.active_tasks,
-        );
+        let kind = self.profile.worker_kind;
+        match self.fresh_telemetry() {
+            Some((telemetry, _)) => {
+                self.metrics
+                    .update_telemetry(kind, telemetry, self.active_tasks);
+            }
+            None => {
+                self.metrics
+                    .mark_unavailable(kind, &self.profile.worker_id, self.active_tasks);
+            }
+        }
     }
 }
 
@@ -174,7 +239,7 @@ impl WorkerService for WorkerGrpcService {
             return Err(Status::not_found("Unknown worker"));
         }
 
-        state.latest_telemetry = NodeTelemetry {
+        let telemetry = NodeTelemetry {
             worker_id: t.worker_id,
             available: t.available,
             cpu_utilization: t.cpu_utilization,
@@ -186,11 +251,13 @@ impl WorkerService for WorkerGrpcService {
             queue_length: t.queue_length,
             estimated_power_watts: t.estimated_power_watts,
         };
-        let worker_kind = state.profile.worker_kind;
-        let active_tasks = state.active_tasks;
-        state
-            .metrics
-            .update_telemetry(worker_kind, &state.latest_telemetry, active_tasks);
+        // How old the caller's values are is unknown, one more reason why this is
+        // for development only.
+        state.latest_sample = Some(TelemetrySample {
+            telemetry,
+            started_at: Instant::now(),
+        });
+        state.publish_metrics();
 
         Ok(Response::new(TelemetryResponse {
             accepted: true,
@@ -248,12 +315,16 @@ impl WorkerService for WorkerGrpcService {
             workload.validate().map_err(Status::invalid_argument)?;
 
             let simulated_duration_ms = if state.profile.worker_kind == WorkerKind::Simulated {
-                estimate_execution_time(&state.profile, &state.latest_telemetry, &workload)
+                let sample = state
+                    .latest_sample
+                    .as_ref()
+                    .ok_or_else(|| Status::unavailable("no telemetry yet"))?;
+                estimate_execution_time(&state.profile, &sample.telemetry, &workload)
             } else {
                 0.0
             };
 
-            let estimated_power_watts = state.latest_telemetry.estimated_power_watts;
+            let estimated_power_watts = state.assumed_power_watts();
             let worker_kind = state.profile.worker_kind;
             let worker_id = state.profile.worker_id.clone();
             let metrics = Arc::clone(&state.metrics);
@@ -327,16 +398,8 @@ impl WorkerService for WorkerGrpcService {
             true,
         );
 
-        {
-            let mut state = self.state.lock().unwrap();
-
-            let available = state.available;
-            let active_tasks = state.active_tasks;
-
-            let next_sample = state.telemetry_source.sample(available, active_tasks);
-            metrics.update_telemetry(worker_kind, &next_sample, active_tasks);
-            state.latest_telemetry = next_sample;
-        }
+        // Best effort: right after the periodic sample there may be nothing new.
+        let _ = self.state.lock().unwrap().refresh_telemetry();
 
         Ok(Response::new(TaskResponse {
             task_id: task.task_id,
@@ -394,7 +457,9 @@ impl WorkerService for WorkerGrpcService {
             return Err(Status::not_found("Unknown worker"));
         }
 
-        let t = &state.latest_telemetry;
+        let (t, age) = state
+            .fresh_telemetry()
+            .ok_or_else(|| Status::unavailable("no fresh telemetry"))?;
 
         Ok(Response::new(TelemetrySnapshot {
             worker_id: t.worker_id.clone(),
@@ -407,6 +472,7 @@ impl WorkerService for WorkerGrpcService {
             network_bandwidth_mbps: t.network_bandwidth_mbps,
             queue_length: t.queue_length,
             estimated_power_watts: t.estimated_power_watts,
+            sample_age_ms: Some(age.as_micros().div_ceil(1000) as u64),
         }))
     }
 }
@@ -635,14 +701,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     profile.validate()?;
 
-    let mut telemetry_source = match worker_kind {
+    let telemetry_source = match worker_kind {
         WorkerKind::Simulated => TelemetrySource::Simulated(SimulatedWorker::new(profile.clone())?),
         WorkerKind::Real => TelemetrySource::Real(WindowsTelemetryCollector::new(profile.clone())),
     };
-    let initial_telemetry = telemetry_source.sample(true, 0);
 
     let worker_metrics = Arc::new(WorkerMetrics::new()?);
-    worker_metrics.update_telemetry(worker_kind, &initial_telemetry, 0);
 
     // Bind to all interfaces by default so the master can reach this worker over
     // the wireless LAN. Firewall scoping is documented in
@@ -677,30 +741,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(Mutex::new(WorkerState {
         profile,
         telemetry_source,
-        latest_telemetry: initial_telemetry,
+        latest_sample: None,
         metrics: Arc::clone(&worker_metrics),
         available: true,
         active_tasks: 0,
     }));
 
+    // CPU utilization is a difference between two readings, so the first sample
+    // takes a moment. Without it the worker would register as unavailable.
+    let mut first_sample = Err("not sampled yet");
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first_sample = state.lock().unwrap().refresh_telemetry();
+        if first_sample.is_ok() {
+            break;
+        }
+    }
+    if let Err(error) = first_sample {
+        eprintln!("WARNING: {error}; this worker is unavailable until it can be sampled");
+    }
+
     // Periodically refresh worker telemetry.
     let telemetry_state = Arc::clone(&state);
 
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let first = tokio::time::Instant::now() + SAMPLE_INTERVAL;
+        let mut interval = tokio::time::interval_at(first, SAMPLE_INTERVAL);
+        // Samples missed during a stall cannot be made up for.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last = first_sample;
 
         loop {
             interval.tick().await;
 
             if let Ok(mut state) = telemetry_state.lock() {
-                let available = state.available;
-                let active_tasks = state.active_tasks;
-                let worker_kind = state.profile.worker_kind;
-                let sample = state.telemetry_source.sample(available, active_tasks);
-                state
-                    .metrics
-                    .update_telemetry(worker_kind, &sample, active_tasks);
-                state.latest_telemetry = sample;
+                let result = state.refresh_telemetry();
+                match (last, result) {
+                    (Ok(()), Err(error)) => eprintln!("WARNING: telemetry sample failed: {error}"),
+                    (Err(_), Ok(())) => println!("Telemetry sampling works again"),
+                    _ => {}
+                }
+                last = result;
             }
         }
     });
@@ -758,14 +839,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let snapshot_state = Arc::clone(&state);
             tokio::spawn(run_master_session(session_config, move || {
-                let state = snapshot_state
+                snapshot_state
                     .lock()
-                    .expect("worker state mutex poisoned while sampling for the master");
-                WorkerRuntimeSnapshot {
-                    telemetry: state.latest_telemetry.clone(),
-                    available: state.available,
-                    active_tasks: state.active_tasks,
-                }
+                    .expect("worker state mutex poisoned while sampling for the master")
+                    .runtime_snapshot()
             }));
         }
         None => {
@@ -852,6 +929,39 @@ pub(crate) mod tests {
         }
     }
 
+    /// CPU counters that advance with every reading, at 10 % load.
+    fn ticking_cpu() -> windows_telemetry::CpuReader {
+        let mut readings = 0;
+        Box::new(move || {
+            readings += 1;
+            Some((90 * readings, 95 * readings, 5 * readings))
+        })
+    }
+
+    fn cpu_utilization(svc: &WorkerGrpcService) -> f64 {
+        let state = svc.state.lock().unwrap();
+        state
+            .latest_sample
+            .as_ref()
+            .unwrap()
+            .telemetry
+            .cpu_utilization
+    }
+
+    async fn ask(svc: &WorkerGrpcService) -> Result<TelemetrySnapshot, Status> {
+        let worker_id = "test-worker".into();
+        svc.get_telemetry(Request::new(WorkerStatusRequest { worker_id }))
+            .await
+            .map(Response::into_inner)
+    }
+
+    /// Make the latest sample look as if it had been started `age` ago.
+    fn age_sample(svc: &WorkerGrpcService, age: Duration) {
+        let started_at = Instant::now().checked_sub(age).unwrap();
+        let mut state = svc.state.lock().unwrap();
+        state.latest_sample.as_mut().unwrap().started_at = started_at;
+    }
+
     pub(crate) fn build_service(kind: WorkerKind) -> WorkerGrpcService {
         build_service_with_legacy_rpc(kind, false)
     }
@@ -861,26 +971,27 @@ pub(crate) mod tests {
         allow_legacy_telemetry_rpc: bool,
     ) -> WorkerGrpcService {
         let profile = test_profile("test-worker", kind);
-        let mut source = match kind {
+        let telemetry_source = match kind {
             WorkerKind::Simulated => {
                 TelemetrySource::Simulated(SimulatedWorker::new(profile.clone()).unwrap())
             }
-            WorkerKind::Real => {
-                TelemetrySource::Real(WindowsTelemetryCollector::new(profile.clone()))
-            }
+            WorkerKind::Real => TelemetrySource::Real(WindowsTelemetryCollector::with_readers(
+                profile.clone(),
+                ticking_cpu(),
+                Box::new(|| Some((16_000, 12_000))),
+            )),
         };
-        let initial = source.sample(true, 0);
-        let metrics = Arc::new(WorkerMetrics::new().unwrap());
-        metrics.update_telemetry(kind, &initial, 0);
+        let mut state = WorkerState {
+            profile,
+            telemetry_source,
+            latest_sample: None,
+            metrics: Arc::new(WorkerMetrics::new().unwrap()),
+            available: true,
+            active_tasks: 0,
+        };
+        state.refresh_telemetry().unwrap();
         WorkerGrpcService {
-            state: Arc::new(Mutex::new(WorkerState {
-                profile,
-                telemetry_source: source,
-                latest_telemetry: initial,
-                metrics,
-                available: true,
-                active_tasks: 0,
-            })),
+            state: Arc::new(Mutex::new(state)),
             allow_legacy_telemetry_rpc,
             subtasks: None,
         }
@@ -906,7 +1017,7 @@ pub(crate) mod tests {
     async fn legacy_report_telemetry_rpc_is_refused_by_default() {
         let svc = build_service(WorkerKind::Real);
 
-        let before = svc.state.lock().unwrap().latest_telemetry.cpu_utilization;
+        let before = cpu_utilization(&svc);
 
         let status = svc
             .report_telemetry(Request::new(sample_telemetry_request("test-worker")))
@@ -915,7 +1026,7 @@ pub(crate) mod tests {
 
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
 
-        let after = svc.state.lock().unwrap().latest_telemetry.cpu_utilization;
+        let after = cpu_utilization(&svc);
         assert_eq!(
             before, after,
             "a refused call must not overwrite worker telemetry"
@@ -933,10 +1044,7 @@ pub(crate) mod tests {
             .into_inner();
 
         assert!(response.accepted);
-        assert_eq!(
-            svc.state.lock().unwrap().latest_telemetry.cpu_utilization,
-            0.99
-        );
+        assert_eq!(cpu_utilization(&svc), 0.99);
     }
 
     #[tokio::test]
@@ -1008,6 +1116,87 @@ pub(crate) mod tests {
         .unwrap_or_else(|_| panic!("active_tasks never became {expected}"));
     }
 
+    #[tokio::test]
+    async fn stale_telemetry_is_withheld_and_makes_the_worker_unavailable() {
+        let svc = build_service(WorkerKind::Real);
+        assert!(ask(&svc).await.unwrap().sample_age_ms.unwrap() < 1_000);
+        assert!(svc.state.lock().unwrap().runtime_snapshot().available);
+
+        // Still usable, and the master is told how old it is.
+        age_sample(&svc, Duration::from_secs(3));
+        let age = ask(&svc).await.unwrap().sample_age_ms.unwrap();
+        assert!((3_000..4_500).contains(&age), "{age}");
+
+        age_sample(&svc, MAX_TELEMETRY_AGE * 2);
+        assert_eq!(
+            ask(&svc).await.unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+        let snapshot = svc.state.lock().unwrap().runtime_snapshot();
+        assert!(!snapshot.available && snapshot.telemetry.is_none());
+
+        // A new sample brings the worker back.
+        svc.state.lock().unwrap().refresh_telemetry().unwrap();
+        assert!(ask(&svc).await.is_ok());
+        assert!(svc.state.lock().unwrap().runtime_snapshot().available);
+    }
+
+    #[tokio::test]
+    async fn failed_readings_neither_replace_nor_renew_a_sample() {
+        for cpu_fails in [true, false] {
+            let svc = build_service(WorkerKind::Real);
+            let collector = |cpu, memory| {
+                TelemetrySource::Real(WindowsTelemetryCollector::with_readers(
+                    test_profile("test-worker", WorkerKind::Real),
+                    cpu,
+                    memory,
+                ))
+            };
+            let failing = if cpu_fails {
+                collector(Box::new(|| None), Box::new(|| Some((16_000, 12_000))))
+            } else {
+                collector(ticking_cpu(), Box::new(|| None))
+            };
+            svc.state.lock().unwrap().telemetry_source = failing;
+
+            // The last good sample stays valid, but only as long as it is fresh.
+            age_sample(&svc, Duration::from_secs(3));
+            assert!(svc.state.lock().unwrap().refresh_telemetry().is_err());
+            assert!(ask(&svc).await.unwrap().sample_age_ms.unwrap() >= 3_000);
+            age_sample(&svc, MAX_TELEMETRY_AGE * 2);
+            assert!(svc.state.lock().unwrap().refresh_telemetry().is_err());
+            assert!(ask(&svc).await.is_err());
+
+            // Without any good sample there is nothing to report either.
+            svc.state.lock().unwrap().latest_sample = None;
+            assert!(ask(&svc).await.is_err());
+            assert!(!svc.state.lock().unwrap().runtime_snapshot().available);
+
+            svc.state.lock().unwrap().telemetry_source =
+                collector(ticking_cpu(), Box::new(|| Some((16_000, 12_000))));
+            svc.state.lock().unwrap().refresh_telemetry().unwrap();
+            assert!(ask(&svc).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn time_spent_collecting_counts_towards_the_age() {
+        const DELAY: Duration = Duration::from_millis(60);
+        let svc = build_service(WorkerKind::Real);
+        svc.state.lock().unwrap().telemetry_source =
+            TelemetrySource::Real(WindowsTelemetryCollector::with_readers(
+                test_profile("test-worker", WorkerKind::Real),
+                ticking_cpu(),
+                Box::new(|| {
+                    std::thread::sleep(DELAY);
+                    Some((16_000, 12_000))
+                }),
+            ));
+        svc.state.lock().unwrap().refresh_telemetry().unwrap();
+        let age = ask(&svc).await.unwrap().sample_age_ms.unwrap();
+        assert!(age >= DELAY.as_millis() as u64, "{age}");
+    }
+
     /// Dropping the future is what tonic does when the caller disconnects.
     #[tokio::test]
     async fn cancelled_execution_does_not_leak_active_tasks() {
@@ -1064,7 +1253,13 @@ pub(crate) mod tests {
     fn windows_telemetry_collector_produces_valid_telemetry() {
         let profile = test_profile("real-win-01", WorkerKind::Real);
         let mut collector = WindowsTelemetryCollector::new(profile);
-        let telemetry = collector.sample(true, 2);
+        // The system's CPU counters advance only every few milliseconds.
+        let telemetry = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                collector.sample(true, 2).ok()
+            })
+            .expect("the system should be readable");
         assert!(telemetry.validate().is_ok());
         assert_eq!(telemetry.queue_length, 2);
     }

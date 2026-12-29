@@ -28,7 +28,7 @@ def verify_onnx_consistency(
     if not ONNX_PATH.exists():
         raise FileNotFoundError(f"Missing ONNX model: {ONNX_PATH}")
 
-    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
     model_cfg = ckpt["config"]
 
     backbone = SchedulerMLP(

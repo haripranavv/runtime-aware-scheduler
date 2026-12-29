@@ -128,6 +128,10 @@ fn capture(stream: impl Read + Send + 'static, output: &Arc<Mutex<String>>) {
 }
 
 fn start_master(port: u16) -> Process {
+    start_master_with(port, true, "heuristic")
+}
+
+fn start_master_with(port: u16, adaptive: bool, predictor: &str) -> Process {
     let model =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/artifacts/scheduler_mlp.onnx");
     let master = Process::start(
@@ -136,13 +140,15 @@ fn start_master(port: u16) -> Process {
         &[
             ("CONTROL_PLANE_BIND_ADDR", format!("127.0.0.1:{port}")),
             ("CONTROLLER_METRICS_BIND_ADDR", "127.0.0.1:0".into()),
+            ("SCHEDULER_PREDICTOR", predictor.into()),
             ("SCHEDULER_MODEL_PATH", model.display().to_string()),
             ("SYNTHETIC_TASKS", "false".into()),
+            ("ADAPTIVE_SCHEDULING", adaptive.to_string()),
             ("WORKER_LEASE_SECONDS", "3".into()),
             ("HEARTBEAT_INTERVAL_SECONDS", "1".into()),
         ],
     );
-    master.wait_for("ONNX Runtime predictor loaded");
+    master.wait_for(&format!("Predictor: {predictor}"));
     master.wait_for("Master control plane listening");
     master
 }
@@ -276,10 +282,11 @@ fn origin_finishes_its_job_when_the_master_restarts() {
 
 /// A large job over helpers of different size, one with a single core. Their
 /// shares are cut into several parts, which must go where the plan put them.
+/// Adaptation is off: it rightly moves parts if this machine slows down meanwhile.
 #[test]
 fn parts_go_to_the_workers_they_were_planned_for() {
     let port = free_port();
-    let master = start_master(port);
+    let master = start_master_with(port, false, "onnx");
     let cores = |n: u32| ("WORKER_CPU_CORES", n.to_string());
     let _small = start_worker("small", port, &[cores(1)]);
     let _big = start_worker("big", port, &[cores(4)]);

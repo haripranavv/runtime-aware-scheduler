@@ -19,6 +19,7 @@ models/
 │   └── training_history.json     # Per-epoch train/val loss history
 ├── dataset/
 │   ├── dataset_generation.py     # Reproducible synthetic dataset generator
+│   ├── dataset_test.py           # Hand-calculated targets; data and checkpoint match the generator
 │   ├── dataset_metadata.json     # Dataset summary statistics (is_synthetic: true)
 │   ├── feature_schema.py         # Canonical 27-feature ordering & units
 │   └── synthetic_dataset.npz     # Generated 24,000-sample synthetic dataset
@@ -31,7 +32,8 @@ models/
 │   ├── evaluate.py               # Evaluates MAE, RMSE, R^2 per output
 │   ├── model.py                  # SchedulerMLP & SchedulerMLPExportWrapper
 │   └── train.py                  # Reproducible training & checkpointing
-├── requirements.txt              # Python dependencies
+├── requirements.lock             # Exact versions with hashes
+├── requirements.txt              # Python dependencies and their lowest versions
 └── README.md
 ```
 
@@ -95,19 +97,56 @@ Shape `[batch_size, 3]` (`float32`, output name `"predictions"`):
 
 | Target | MAE | RMSE | $R^2$ |
 |---|---:|---:|---:|
-| `execution_time_ms` | `2318.8208` | `14674.3662` | `0.90544` |
-| `energy_joules` | `275.2539` | `1752.6422` | `0.87711` |
-| `network_overhead_ms` | `37.4024` | `164.0113` | `0.95854` |
+| `execution_time_ms` | `128.4780` | `854.7305` | `0.80777` |
+| `energy_joules` | `12.3163` | `57.3570` | `0.87004` |
+| `network_overhead_ms` | `29.6637` | `118.2171` | `0.97846` |
 
 ONNX Runtime vs. PyTorch numerical consistency across 3,600 held-out samples:
-- Max relative difference: `3.86e-06` (`execution_time_ms`), `3.85e-06` (`energy_joules`), `2.44e-06` (`network_overhead_ms`).
+- Max relative difference: `2.91e-06` (`execution_time_ms`), `2.37e-06` (`energy_joules`), `2.38e-06` (`network_overhead_ms`).
+
+These values follow the correction of a unit error that made memory-bound times and energies 1,000 times too high (see [the Phase 3 documentation](../docs/phase3-adaptive-scheduling.md#memory-bandwidth-correction)). Execution time by task kind, before and after, each against its own test targets:
+
+| Task kind | Median relative error | $R^2$ |
+|---|---:|---:|
+| CPU-bound | 6.8 % → 8.0 % | 0.896 → 0.756 |
+| Memory-bound | 8.0 % → 6.6 % | 0.877 → 0.945 |
+| Network-bound | 5.3 % → 5.2 % | 0.969 → 0.964 |
+| GPU-bound | 5.2 % → 5.6 % | 0.963 → 0.969 |
+
+- The overall $R^2$ of execution time fell from 0.905 because the inflated memory-bound rows used to dominate it. Now 1 % of the test rows cause 95 % of the squared error. The largest are CPU-bound tasks on small, almost saturated workers, whose times of 20 to 40 s the model underestimates by up to a factor of 4.
+- The CPU-bound rows are identical before and after, so their decline comes from training again, not from the data. Repeating the unchanged training with six initial seeds gave an $R^2$ of 0.84 to 0.90 on the old data and 0.79 to 0.86 on the new: mostly chance, possibly with a small real decline.
+- The plain heuristic still reaches a higher overall $R^2$ (0.999), because the targets come from nearly the same formulas. For memory-bound tasks the model is closer (6.6 % against 38.8 % median error), only because the heuristic lacks the queueing penalty assumed by the generator. Neither says anything about real hardware.
+
+To reproduce all artifacts, run from `models/`: `dataset/dataset_generation.py`, `training/train.py`, `training/evaluate.py`, `export/export_onnx.py`, then the checks `inference/inference_test.py` and `dataset/dataset_test.py`.
+
+---
+
+## Choice of Predictor
+
+The controller uses its heuristic by default. `SCHEDULER_PREDICTOR=onnx` selects this model.
+
+- Synthetic evaluation does not establish how accurate either is on real hardware. The targets come from nearly the same formulas as the heuristic.
+- The model ranks memory-bound and GPU-bound tasks better only if the queueing penalty assumed by the generator is real, which has not been measured. For CPU-bound tasks, the only kind that is offloaded, it is not better.
+- The model should become the default only after it was trained and evaluated on measured executions.
+
+---
+
+## Python Environment
+
+Verified with Python 3.12 on Windows x64 and the versions in `requirements.lock`:
+
+```bash
+pip install --require-hashes -r requirements.lock
+```
+
+`requirements.txt` states the lowest acceptable versions. Those of `torch`, `onnx` and `scikit-learn` exclude releases with known vulnerabilities; the lowest versions themselves were not tested. Checkpoints are loaded with `weights_only=True`, which refuses pickled objects other than plain data and tensors.
 
 ---
 
 ## Rust Integration & Heuristic Fallback
 
 - `scheduler-core` exposes `ObjectivePredictor`, `PredictionOutput`, `extract_features`, and `rank_workers_with_predictor` while preserving `estimate_execution_time`, `rank_workers`, and `select_worker`.
-- `controller` loads `models/artifacts/scheduler_mlp.onnx` (or `SCHEDULER_MODEL_PATH`) via `ort` (`OnnxPredictor`).
+- With `SCHEDULER_PREDICTOR=onnx`, `controller` loads `models/artifacts/scheduler_mlp.onnx` (or `SCHEDULER_MODEL_PATH`) via `ort` (`OnnxPredictor`).
 - If the ONNX model is missing, fails to load, or produces any invalid/non-finite prediction for any candidate, `rank_workers_with_predictor` falls back consistently to heuristic estimates for the entire ranking operation (never mixing ML and heuristic estimates within one ranking).
 
 ---

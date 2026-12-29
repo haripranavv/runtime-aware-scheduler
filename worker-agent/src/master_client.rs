@@ -33,7 +33,8 @@ const TCP_KEEPALIVE_SECS: u64 = 15;
 /// Runtime state the master needs from this worker.
 #[derive(Debug, Clone)]
 pub struct WorkerRuntimeSnapshot {
-    pub telemetry: NodeTelemetry,
+    /// Absent if there is no fresh sample.
+    pub telemetry: Option<NodeTelemetry>,
     pub available: bool,
     pub active_tasks: u32,
 }
@@ -323,7 +324,9 @@ where
             }
         }
 
-        let telemetry = current.telemetry;
+        let Some(telemetry) = current.telemetry else {
+            continue;
+        };
         let push = client
             .push_telemetry(TelemetryRequest {
                 worker_id: worker_id.to_string(),
@@ -585,7 +588,7 @@ mod tests {
                 session: handle.clone(),
             },
             || WorkerRuntimeSnapshot {
-                telemetry: NodeTelemetry {
+                telemetry: Some(NodeTelemetry {
                     worker_id: "w1".into(),
                     available: true,
                     cpu_utilization: 0.1,
@@ -596,7 +599,7 @@ mod tests {
                     network_bandwidth_mbps: 900.0,
                     queue_length: 0,
                     estimated_power_watts: 50.0,
-                },
+                }),
                 available: true,
                 active_tasks: 0,
             },

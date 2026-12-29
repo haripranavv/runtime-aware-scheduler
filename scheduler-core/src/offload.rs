@@ -42,7 +42,7 @@ pub struct Link {
 
 impl Link {
     /// Time to move `bytes` once, excluding latency.
-    fn transfer_ms(self, bytes: f64) -> f64 {
+    pub fn transfer_ms(self, bytes: f64) -> f64 {
         if bytes <= 0.0 {
             0.0
         } else {

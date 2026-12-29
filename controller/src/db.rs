@@ -34,6 +34,7 @@ pub fn task_kind_str(kind: TaskKind) -> &'static str {
 pub fn prediction_source_str(source: PredictionSource) -> &'static str {
     match source {
         PredictionSource::Model => "onnx",
+        PredictionSource::Heuristic => "heuristic",
         PredictionSource::HeuristicFallback => "heuristic_fallback",
     }
 }
@@ -45,7 +46,12 @@ pub struct DecisionRecordEvent {
     pub submitted_at: DateTime<Utc>,
     pub decided_at: DateTime<Utc>,
     pub candidates: Vec<WorkerCandidate>,
+    /// Estimates of the model or the heuristic, the selected worker first.
+    pub predicted: Vec<WorkerEstimate>,
+    /// The same after adaptation, in the same order, with the resulting scores.
     pub rankings: Vec<WorkerEstimate>,
+    /// Why the first worker was selected.
+    pub selection_reason: &'static str,
     pub prediction_source: PredictionSource,
     pub fallback_reason: Option<FallbackReason>,
     pub model_artifact_path: Option<String>,
@@ -312,6 +318,13 @@ pub async fn persist_decision(
     let selected = event.rankings.first().ok_or_else(|| {
         sqlx::Error::Protocol("Cannot persist decision with empty rankings".into())
     })?;
+    let predicted_for = |worker_id: &str| {
+        let mut predicted = event.predicted.iter();
+        predicted
+            .find(|p| p.worker_id == worker_id)
+            .ok_or_else(|| sqlx::Error::Protocol(format!("No prediction for {worker_id}")))
+    };
+    let predicted = predicted_for(&selected.worker_id)?;
 
     let mut tx = pool.begin().await?;
 
@@ -328,9 +341,9 @@ pub async fn persist_decision(
             model_artifact_path, model_sha256,
             predicted_execution_time_ms, predicted_energy_joules, predicted_network_overhead_ms,
             total_score, weight_execution_time, weight_energy, weight_network,
-            decision_latency_ms, decided_at
+            decision_latency_ms, decided_at, selection_reason
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         "#,
     )
     .bind(event.decision_uuid)
@@ -340,40 +353,46 @@ pub async fn persist_decision(
     .bind(event.fallback_reason.map(|r| r.as_str()))
     .bind(event.model_artifact_path.as_deref())
     .bind(event.model_sha256.as_deref())
-    .bind(selected.execution_time_ms)
-    .bind(selected.energy_joules)
-    .bind(selected.network_overhead_ms)
+    .bind(predicted.execution_time_ms)
+    .bind(predicted.energy_joules)
+    .bind(predicted.network_overhead_ms)
     .bind(selected.total_score)
     .bind(event.objectives.execution_time_weight)
     .bind(event.objectives.energy_weight)
     .bind(event.objectives.network_weight)
     .bind(event.decision_latency_ms)
     .bind(event.decided_at)
+    .bind(event.selection_reason)
     .execute(&mut *tx)
     .await?;
 
     for (idx, estimate) in event.rankings.iter().enumerate() {
+        let predicted = predicted_for(&estimate.worker_id)?;
         sqlx::query(
             r#"
             INSERT INTO worker_estimates (
                 decision_uuid, worker_id, rank_position, selected,
                 predicted_execution_time_ms, predicted_energy_joules, predicted_network_overhead_ms,
-                normalized_time, normalized_energy, normalized_network, total_score
+                normalized_time, normalized_energy, normalized_network, total_score,
+                adjusted_execution_time_ms, adjusted_energy_joules, adjusted_network_overhead_ms
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             "#,
         )
         .bind(event.decision_uuid)
         .bind(&estimate.worker_id)
         .bind(idx as i32)
         .bind(idx == 0)
-        .bind(estimate.execution_time_ms)
-        .bind(estimate.energy_joules)
-        .bind(estimate.network_overhead_ms)
+        .bind(predicted.execution_time_ms)
+        .bind(predicted.energy_joules)
+        .bind(predicted.network_overhead_ms)
         .bind(estimate.normalized_time)
         .bind(estimate.normalized_energy)
         .bind(estimate.normalized_network)
         .bind(estimate.total_score)
+        .bind(estimate.execution_time_ms)
+        .bind(estimate.energy_joules)
+        .bind(estimate.network_overhead_ms)
         .execute(&mut *tx)
         .await?;
     }
@@ -526,10 +545,20 @@ mod tests {
 
         // An applied migration is immutable: add a new file and a new entry here
         // instead of editing an existing one.
-        const EXPECTED: [(i64, &str); 1] = [(
-            1,
-            "195ac4e006eb464906516f66936ad6efcac65f5a00658ad4192e17679b1d95ef329ca01d5beda6ba4bd38bbad1c90ca2",
-        )];
+        const EXPECTED: [(i64, &str); 3] = [
+            (
+                1,
+                "195ac4e006eb464906516f66936ad6efcac65f5a00658ad4192e17679b1d95ef329ca01d5beda6ba4bd38bbad1c90ca2",
+            ),
+            (
+                2,
+                "e4631ec6e0af138407827afa16900af404ddf021fe16575e42cfadfa1279e3cd45b855d54ed4e32525f7616bb0a373e6",
+            ),
+            (
+                3,
+                "366aecdb70cfa0885034b19ef28319149122e62a734556ff881e84c3f1a41e66010a349a9fb9d2cd4fb3123928fe6133",
+            ),
+        ];
 
         let migrator = sqlx::migrate!("../migrations");
         let actual: Vec<(i64, String)> = migrator
@@ -654,6 +683,22 @@ mod tests {
             estimated_power_watts: 60.0,
         };
 
+        let predicted = WorkerEstimate {
+            worker_id: "real-win-01".into(),
+            execution_time_ms: 25.0,
+            energy_joules: 1.5,
+            network_overhead_ms: 2.1,
+            normalized_time: 0.0,
+            normalized_energy: 0.0,
+            normalized_network: 0.0,
+            total_score: 0.0,
+        };
+        let adjusted = WorkerEstimate {
+            execution_time_ms: 20.0,
+            energy_joules: 1.2,
+            network_overhead_ms: 7.5,
+            ..predicted.clone()
+        };
         let decision = DecisionRecordEvent {
             decision_uuid,
             workload: workload.clone(),
@@ -663,16 +708,9 @@ mod tests {
                 profile: profile.clone(),
                 telemetry,
             }],
-            rankings: vec![WorkerEstimate {
-                worker_id: "real-win-01".into(),
-                execution_time_ms: 25.0,
-                energy_joules: 1.5,
-                network_overhead_ms: 2.1,
-                normalized_time: 0.0,
-                normalized_energy: 0.0,
-                normalized_network: 0.0,
-                total_score: 0.0,
-            }],
+            predicted: vec![predicted],
+            rankings: vec![adjusted],
+            selection_reason: "kept_incumbent",
             prediction_source: PredictionSource::Model,
             fallback_reason: None,
             model_artifact_path: Some("models/artifacts/scheduler_mlp.onnx".into()),
@@ -686,6 +724,50 @@ mod tests {
         };
 
         persist_decision(&pool, &decision).await.unwrap();
+
+        // Prediction and adjustment are kept apart, for one worker as for all.
+        let stored: (f64, f64, f64, f64, String) = sqlx::query_as(
+            r#"
+            SELECT d.predicted_execution_time_ms, e.predicted_execution_time_ms,
+                   e.adjusted_execution_time_ms, e.adjusted_network_overhead_ms,
+                   d.selection_reason
+            FROM scheduling_decisions d JOIN worker_estimates e USING (decision_uuid)
+            WHERE d.decision_uuid = $1
+            "#,
+        )
+        .bind(decision_uuid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (25.0, 25.0, 20.0, 7.5, "kept_incumbent".into()));
+
+        // Every source a decision can have must be accepted by the schema.
+        for (source, reason) in [
+            (PredictionSource::Heuristic, None),
+            (
+                PredictionSource::HeuristicFallback,
+                Some(FallbackReason::ModelUnavailable),
+            ),
+        ] {
+            let decision_uuid = Uuid::new_v4();
+            let decision = DecisionRecordEvent {
+                decision_uuid,
+                prediction_source: source,
+                fallback_reason: reason,
+                model_artifact_path: None,
+                model_sha256: None,
+                ..decision.clone()
+            };
+            persist_decision(&pool, &decision).await.unwrap();
+            let stored: String = sqlx::query_scalar(
+                "SELECT prediction_source FROM scheduling_decisions WHERE decision_uuid = $1",
+            )
+            .bind(decision_uuid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(stored, prediction_source_str(source));
+        }
 
         // Attempt 1 (linked)
         persist_execution(

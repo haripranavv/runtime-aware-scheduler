@@ -127,7 +127,7 @@ impl SubtaskExecutor {
         {
             let state = self.state.lock().unwrap();
             result.estimated_energy_joules =
-                state.latest_telemetry.estimated_power_watts * result.execution_time_ms / 1000.0;
+                state.assumed_power_watts() * result.execution_time_ms / 1000.0;
             state.metrics.record_execution(
                 &result.worker_id,
                 state.profile.worker_kind,

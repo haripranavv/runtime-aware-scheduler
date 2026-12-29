@@ -185,7 +185,7 @@ With `WORKER_KIND=real`, a worker runs actual CPU computation, measures its dura
 
 ### 7. Model-Based Prediction
 
-A PyTorch model trained on synthetic data is exported to ONNX and used by the controller to predict execution time, energy, and network overhead. If the model is missing or returns invalid values, the controller falls back to the heuristic estimates. See [the model documentation](models/README.md).
+A PyTorch model trained on synthetic data is exported to ONNX and can predict execution time, energy, and network overhead for the controller. It is optional: by default the controller uses its heuristic, and `SCHEDULER_PREDICTOR=onnx` selects the model. If the model is missing or returns invalid values, the controller falls back to the heuristic. Its accuracy was evaluated on synthetic data only, which says nothing about real hardware. See [the model documentation](models/README.md).
 
 ### 8. Task Deferral
 
@@ -202,7 +202,19 @@ A real worker can own a job, keep part of it and have the rest computed by other
 
 One deterministic, independently partitionable workload is supported. Arbitrary applications cannot be partitioned. Simulated workers compute nothing and take no part. This has been tested between processes on one machine, not yet across laptops. See [the offloading documentation](docs/phase2-offloading.md) for the protocol, failure handling and a demo.
 
-### 10. Persistence and Monitoring
+### 10. Adaptive Scheduling
+
+The controller learns from what it observes at run time:
+
+- Estimates are corrected by measured execution times, round trips and transfer rates. The model and its inputs are unchanged.
+- Small fluctuations do not move work between workers; clear improvements do.
+- A planned part is moved, or returned to its original worker, if conditions deteriorated since the plan.
+- A part that takes conspicuously long is also given to another worker, and the first valid result counts.
+- Workers are ranked only on telemetry that the master can show to be at most 5 s old. Values that cannot be read are never made up.
+
+It can be switched off with `ADAPTIVE_SCHEDULING=false`. See [the adaptive scheduling documentation](docs/phase3-adaptive-scheduling.md).
+
+### 11. Persistence and Monitoring
 
 - With `DATABASE_URL` set, the controller records scheduling decisions, worker estimates, telemetry snapshots, and executions in PostgreSQL. Without it, scheduling continues and nothing is recorded.
 - The controller and workers expose Prometheus metrics, by default on port 9090 and on the worker's port plus 1000.
@@ -215,6 +227,7 @@ runtime-aware-scheduler/
 ├── controller/
 │   ├── src/
 │   │   ├── main.rs
+│   │   ├── adaptive.rs
 │   │   ├── channel_pool.rs
 │   │   ├── control_plane.rs
 │   │   ├── db.rs
@@ -232,6 +245,8 @@ runtime-aware-scheduler/
 ├── scheduler-core/
 │   ├── src/
 │   │   ├── lib.rs
+│   │   ├── adaptive.rs
+│   │   ├── adaptive_tests.rs
 │   │   ├── offload.rs
 │   │   └── scheduler.rs
 │   └── Cargo.toml
@@ -261,7 +276,8 @@ runtime-aware-scheduler/
 │   └── worker.proto
 │
 ├── migrations/
-│   └── 0001_initial_schema.sql
+│   ├── 0001_initial_schema.sql
+│   └── 0002_adaptive_scheduling.sql
 │
 ├── models/
 │   ├── artifacts/
@@ -270,11 +286,13 @@ runtime-aware-scheduler/
 │   ├── inference/
 │   ├── training/
 │   ├── README.md
+│   ├── requirements.lock
 │   └── requirements.txt
 │
 ├── docs/
 │   ├── phase1-wlan-setup.md
-│   └── phase2-offloading.md
+│   ├── phase2-offloading.md
+│   └── phase3-adaptive-scheduling.md
 │
 ├── Cargo.toml
 ├── Cargo.lock
@@ -349,8 +367,9 @@ Checked items are implemented; unchecked items are planned.
 - [x] Dynamic worker registration, heartbeats, and address-change handling.
 - [x] Task deferral when no suitable worker is available.
 - [x] Distributed offloading of a partitionable workload (tested on one machine).
+- [x] Adaptive scheduling from execution feedback, with straggler handling (tested on one machine).
 - [ ] Validation across separate machines on a wireless LAN.
-- [ ] Memory-bandwidth unit correction and model retraining.
+- [x] Memory-bandwidth unit correction and model retraining (synthetic data).
 - [ ] Docker packaging.
 - [ ] Benchmarking against baseline scheduling algorithms.
 - [ ] Performance evaluation and experimental analysis.
@@ -364,12 +383,14 @@ The framework is intended to support experimental evaluation of scheduling decis
 ## Current Limitations
 
 - The prediction model is trained on synthetic data generated from heuristic resource-capacity formulas, not on measurements.
-- Memory-bound execution-time estimates are about 1,000 times too high because of a unit error in the memory-bandwidth formula. The training data uses the same formula, so memory-bound results should not be used for benchmarking until both are corrected.
+- Memory bandwidth is an assumed value (40 GB/s for every worker), not a measurement, so memory-bound estimates are not calibrated to the actual machine.
+- Estimates and simulated durations of memory-bound tasks recorded before the memory-bandwidth unit correction are about 1,000 times too high and must not be compared with later ones.
 - Energy consumption is estimated from power telemetry rather than directly measured.
 - GPU compute capacity is represented using a simplified capacity parameter.
 - No worker runs GPU code. Real workers execute every task as CPU computation, and simulated workers wait for the estimated duration.
 - The controller's own tasks are dispatched one at a time, and deferred tasks are lost when the controller restarts.
 - Only one built-in workload can be split across workers, and jobs in progress are not resumed after a controller restart. See [all offloading limitations](docs/phase2-offloading.md#known-limitations).
+- What adaptive scheduling has learned is lost when the controller restarts, and its thresholds are not yet tuned on real machines.
 - Communication is unencrypted and worker registration is unauthenticated.
 
 These limitations will be addressed through calibration, real-worker execution, benchmarking, and integration of the remaining components.

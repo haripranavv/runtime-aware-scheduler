@@ -175,7 +175,8 @@ Also confirm both laptops share a subnet — a router with separate 2.4 GHz and
 | `HEARTBEAT_INTERVAL_SECONDS` | `5` | Interval requested of workers |
 | `TASK_RETRY_INTERVAL_SECONDS` | `5` | Longest wait before deferred tasks are retried; a worker joining or returning triggers a retry sooner |
 | `DATABASE_URL` | unset | PostgreSQL; persistence is skipped when unset |
-| `SCHEDULER_MODEL_PATH` | `models/artifacts/scheduler_mlp.onnx` | ONNX model |
+| `SCHEDULER_PREDICTOR` | `heuristic` | `onnx` uses the ONNX model instead |
+| `SCHEDULER_MODEL_PATH` | `models/artifacts/scheduler_mlp.onnx` | ONNX model; used only with `SCHEDULER_PREDICTOR=onnx` |
 
 Variables for offloaded jobs are listed in
 [the offloading documentation](phase2-offloading.md#configuration).

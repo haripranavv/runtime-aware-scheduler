@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use tonic::transport::{Channel, Server, server::TcpIncoming};
 use tonic::{Code, Request, Response, Status};
 
+use crate::adaptive::AdaptiveConfig;
 use crate::job_service::JobApi;
 use crate::registry::{ProfileProvenance, WorkerEndpoint};
 use crate::worker::job_service_client::JobServiceClient;
@@ -46,8 +47,14 @@ struct StubWorker {
     /// How long it takes to complete a subtask.
     work: Duration,
     load: Arc<Mutex<Load>>,
+    /// CPU utilization, latency and bandwidth reported instead of the usual.
+    conditions: Arc<Mutex<Option<(f64, f64, f64)>>>,
+    /// Execution time reported for each record; by default 1 ms for everything.
+    ms_per_record: Option<f64>,
     /// How many of the next telemetry requests it answers too late.
     stalls: Arc<Mutex<u32>>,
+    /// Age it states for its telemetry, and how long it takes to answer.
+    telemetry: Arc<Mutex<(Option<u64>, Duration)>>,
 }
 
 /// Tasks on a stub worker, which like a real one takes one per core.
@@ -109,17 +116,22 @@ impl WorkerService for StubWorker {
         if stalled {
             tokio::time::sleep(PROBE_TIMEOUT * 2).await;
         }
+        let (sample_age_ms, delay) = *self.telemetry.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        let usual = (0.1, self.latency_ms, self.bandwidth_mbps);
+        let (cpu, latency_ms, bandwidth_mbps) = self.conditions.lock().unwrap().unwrap_or(usual);
         Ok(Response::new(TelemetrySnapshot {
             worker_id: request.into_inner().worker_id,
             available: true,
-            cpu_utilization: 0.1,
+            cpu_utilization: cpu,
             memory_utilization: 0.2,
             gpu_utilization: 0.0,
-            network_latency_ms: self.latency_ms,
-            network_bandwidth_mbps: self.bandwidth_mbps,
+            network_latency_ms: latency_ms,
+            network_bandwidth_mbps: bandwidth_mbps,
             queue_length: 0,
             estimated_power_watts: 60.0,
             memory_bandwidth_utilization: 0.1,
+            sample_age_ms,
         }))
     }
 
@@ -141,6 +153,9 @@ impl WorkerService for StubWorker {
         self.received.lock().unwrap().push(assignment.clone());
 
         let mut result = result_for(&assignment);
+        if let Some(ms) = self.ms_per_record {
+            result.execution_time_ms = ms * assignment.input.len() as f64 / RECORD_BYTES as f64;
+        }
         match self.behaviour {
             Behaviour::Refuse => {
                 return Ok(Response::new(AssignmentAck {
@@ -236,6 +251,10 @@ impl Master {
     }
 
     async fn start_with(config: OffloadConfig) -> Self {
+        Self::start_adaptive(config, AdaptiveConfig::default()).await
+    }
+
+    async fn start_adaptive(config: OffloadConfig, adaptive: AdaptiveConfig) -> Self {
         let registry = Arc::new(WorkerRegistry::new(15, 5));
         let metrics = Arc::new(ControllerMetrics::new().unwrap());
         let coordinator = Arc::new(OffloadCoordinator::new(
@@ -253,6 +272,7 @@ impl Master {
                 },
             },
             config,
+            Arc::new(AdaptiveScheduler::new(adaptive, Arc::clone(&metrics))),
         ));
         tokio::spawn(Arc::clone(&coordinator).run_sweeper());
 
@@ -341,7 +361,10 @@ impl Master {
             cores: CORES,
             work: Duration::ZERO,
             load: Arc::default(),
+            conditions: Arc::default(),
+            ms_per_record: None,
             stalls: Arc::default(),
+            telemetry: Arc::new(Mutex::new((Some(0), Duration::ZERO))),
         }
     }
 
@@ -1157,4 +1180,233 @@ async fn a_worker_that_always_refuses_is_given_up() {
     assert_eq!(outcomes[0].state(), SubtaskState::Failed);
     let refused = worker.load.lock().unwrap().refused;
     assert!(refused <= 15, "offered {refused} times");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: adaptation
+// ---------------------------------------------------------------------------
+
+/// Plan a job over "a" and "b", let conditions change, then submit the parts.
+/// Returns the outcome of the part planned for "a".
+async fn after_change(
+    change: impl FnOnce(&StubWorker, &StubWorker),
+    adaptive: AdaptiveConfig,
+) -> (Master, SubtaskOutcome) {
+    let master = Master::start_adaptive(OffloadConfig::default(), adaptive).await;
+    let mut origin = master.origin().await;
+    let a = master.worker("a", Behaviour::Complete).await;
+    let b = master.worker("b", Behaviour::Complete).await;
+    let plan = origin.plan(origin.describe("job")).await;
+    let allocation = master.coordinator.table().allocation("job");
+    let index = allocation.iter().position(|(w, _)| w == "a").unwrap();
+    change(&a, &b);
+    let inputs = origin.submit_parts(&plan).await;
+    let outcome = origin.collect_all(&plan).await.swap_remove(index);
+    if outcome.state() == SubtaskState::Completed {
+        assert_eq!(outcome.output, transform(&inputs[index]));
+    }
+    (master, outcome)
+}
+
+const DEAD_SLOW_LINK: (f64, f64, f64) = (0.1, 20_000.0, 1.0);
+
+#[tokio::test]
+async fn a_part_leaves_its_planned_worker_only_when_conditions_changed_much() {
+    let review = |outcome: &str| format!(r#"placement_reviews_total{{outcome="{outcome}"}}"#);
+    let on = AdaptiveConfig::default();
+    let set = |w: &StubWorker, to| *w.conditions.lock().unwrap() = Some(to);
+
+    // A little more load and latency: the plan stands.
+    let (master, outcome) = after_change(|a, _| set(a, (0.2, 5.0, 900.0)), on).await;
+    assert_eq!(outcome.executed_by, "a");
+    assert_eq!(master.metric(&review("moved")), 0.0);
+
+    // Overloaded, or its link collapsed: the other worker takes over.
+    for change in [(0.99, 1.0, 1000.0), DEAD_SLOW_LINK] {
+        let (master, outcome) = after_change(|a, _| set(a, change), on).await;
+        assert_eq!(outcome.executed_by, "b", "{change:?}");
+        assert_eq!(outcome.attempts, 1, "moving is not a failure");
+        assert_eq!(master.metric(&review("moved")), 1.0);
+    }
+
+    // No link is usable any more: the origin is faster by itself.
+    let everywhere = |a: &StubWorker, b: &StubWorker| {
+        set(a, DEAD_SLOW_LINK);
+        set(b, DEAD_SLOW_LINK);
+    };
+    let (master, outcome) = after_change(everywhere, on).await;
+    assert_eq!(outcome.state(), SubtaskState::Failed);
+    assert_eq!(outcome.message, "no_longer_beneficial");
+    assert_eq!(master.metric(&review("returned")), 2.0);
+
+    // Switched off, the plan stands whatever happens.
+    let off = AdaptiveConfig {
+        enabled: false,
+        ..on
+    };
+    let (_, outcome) = after_change(|a, _| set(a, DEAD_SLOW_LINK), off).await;
+    assert_eq!(outcome.executed_by, "a");
+}
+
+#[tokio::test]
+async fn jobs_are_offloaded_only_to_workers_with_fresh_telemetry() {
+    let master = Master::start().await;
+    let mut origin = master.origin().await;
+    let w = master.worker("w", Behaviour::Complete).await;
+    for (id, age) in [("stale", Some(6_000)), ("unknown", None)] {
+        w.telemetry.lock().unwrap().0 = age;
+        let plan = origin.plan(origin.describe(id)).await;
+        assert_eq!(plan.state(), JobState::LocalOnly, "{id}");
+        assert!(w.received().is_empty());
+    }
+    w.telemetry.lock().unwrap().0 = Some(0);
+    let (plan, _) = origin.start("recovered").await;
+    assert_eq!(origin.collect_all(&plan).await[0].executed_by, "w");
+}
+
+/// While the alternatives are being asked, the planned worker's sample expires.
+#[tokio::test]
+async fn telemetry_that_expires_during_a_review_is_not_used() {
+    let change = |a: &StubWorker, b: &StubWorker| {
+        *a.conditions.lock().unwrap() = Some(DEAD_SLOW_LINK);
+        a.telemetry.lock().unwrap().0 = Some(4_500);
+        b.telemetry.lock().unwrap().1 = Duration::from_millis(600);
+    };
+    let (master, outcome) = after_change(change, AdaptiveConfig::default()).await;
+    assert_eq!(outcome.executed_by, "b");
+    // Nothing was concluded from it: "b" was chosen after "a" was given up.
+    for outcome in ["moved", "kept", "returned"] {
+        let reviews = format!(r#"placement_reviews_total{{outcome="{outcome}"}}"#);
+        assert_eq!(master.metric(&reviews), 0.0, "{outcome}");
+    }
+}
+
+#[tokio::test]
+async fn a_straggler_is_overtaken_by_a_backup_and_its_result_discarded() {
+    let master = Master::start().await;
+    let mut origin = master.origin().await;
+    let slow = master.worker("slow", Behaviour::Silent).await;
+    let fast = master.worker("fast", Behaviour::Complete).await;
+    let (plan, inputs) = origin.start("job").await;
+    let started = Instant::now();
+    let outcomes = origin.collect_all(&plan).await;
+
+    // Far sooner than the deadline of more than 10 s.
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(outcomes.iter().all(|o| o.executed_by == "fast"));
+    for (outcome, input) in outcomes.iter().zip(&inputs) {
+        assert_eq!(outcome.output, transform(input));
+    }
+    assert_eq!(fast.received().len(), 2);
+    assert_eq!(master.metric(r#"stragglers_total{worker_id="slow"}"#), 1.0);
+    assert_eq!(master.metric(r#"backups_total{result="backup_won"}"#), 1.0);
+
+    let late = result_for(&slow.first_assignment().await);
+    let ack = origin.client.report_subtask_result(late).await.unwrap();
+    assert_eq!(ack.into_inner().disposition(), ResultDisposition::Stale);
+    assert!(origin.report("job", &[]).await.accepted);
+}
+
+#[tokio::test]
+async fn a_straggler_without_an_alternative_is_left_to_finish() {
+    let master = Master::start().await;
+    let mut origin = master.origin().await;
+    let only = master.worker("only", Behaviour::Silent).await;
+    let (plan, _) = origin.start("job").await;
+    let assignment = only.first_assignment().await;
+    let straggling = r#"backups_total{result="no_suitable_worker"}"#;
+    eventually("a straggler", || {
+        (master.metric(straggling) == 1.0).then_some(())
+    })
+    .await;
+
+    let ack = origin
+        .client
+        .report_subtask_result(result_for(&assignment))
+        .await
+        .unwrap();
+    assert_eq!(ack.into_inner().disposition(), ResultDisposition::Accepted);
+    let outcomes = origin.collect_all(&plan).await;
+    assert_eq!((outcomes[0].attempts, only.received().len()), (1, 1));
+}
+
+/// Both report the same hardware and load, but one takes six times as long.
+#[tokio::test]
+async fn measured_durations_shift_work_to_the_faster_worker() {
+    let master = Master::start().await;
+    let mut origin = master.origin().await;
+    // The origin needs 10 ms for each record.
+    for (id, ms_per_record) in [("a-slow", 30.0), ("b-fast", 5.0)] {
+        let stub = StubWorker {
+            ms_per_record: Some(ms_per_record),
+            ..master.stub(Behaviour::Complete)
+        };
+        let port = master.serve(&stub).await;
+        master.register(id, WorkerKind::Real, port).await;
+    }
+
+    let mut ratios = Vec::new();
+    for round in 0..5 {
+        let job = format!("job-{round}");
+        let plan = origin.plan(origin.describe(&job)).await;
+        let allocation = master.coordinator.table().allocation(&job);
+        let share = |id: &str| -> f64 {
+            let records = allocation.iter().filter(|(w, _)| w == id).map(|(_, n)| *n);
+            records.sum::<u64>() as f64
+        };
+        ratios.push(share("b-fast") / share("a-slow").max(1.0));
+        origin.submit_parts(&plan).await;
+        origin.collect_all(&plan).await;
+        assert!(origin.report(&job, &[]).await.accepted);
+    }
+    assert!(
+        (0.7..1.4).contains(&ratios[0]),
+        "nothing known yet: {ratios:?}"
+    );
+    assert!(ratios[4] > 2.0, "{ratios:?}");
+    assert!(ratios[4] > ratios[1], "{ratios:?}");
+}
+
+/// Compares the duration of a job with a worker that stalls, with and without
+/// adaptation. Durations are measured, but the workers are scripted: they wait
+/// instead of computing, on loopback.
+#[tokio::test]
+#[ignore = "Evaluation, prints a comparison"]
+async fn evaluate_straggler_mitigation() {
+    let run = |enabled: bool, stalling: bool| async move {
+        let adaptive = AdaptiveConfig {
+            enabled,
+            ..AdaptiveConfig::default()
+        };
+        let master = Master::start_adaptive(OffloadConfig::default(), adaptive).await;
+        let mut origin = master.origin().await;
+        for id in ["a", "b", "c"] {
+            let stub = StubWorker {
+                work: Duration::from_millis(if stalling && id == "a" { 30_000 } else { 750 }),
+                ..master.stub(Behaviour::Complete)
+            };
+            let port = master.serve(&stub).await;
+            master.register(id, WorkerKind::Real, port).await;
+        }
+        let started = Instant::now();
+        let (plan, _) = origin.start("job").await;
+        let mut seen = Vec::new();
+        while seen.len() < plan.remote_records.len() {
+            let response = origin.collect("job", &seen).await.unwrap();
+            seen.extend(response.outcome.map(|o| o.subtask_id));
+        }
+        started.elapsed().as_millis()
+    };
+    for stalling in [false, true] {
+        let mut measured = [Vec::new(), Vec::new()];
+        for _ in 0..3 {
+            let (off, on) = tokio::join!(run(false, stalling), run(true, stalling));
+            measured[0].push(off);
+            measured[1].push(on);
+        }
+        println!(
+            "EVALUATION stalling={stalling}: off={:?} ms, on={:?} ms",
+            measured[0], measured[1]
+        );
+    }
 }

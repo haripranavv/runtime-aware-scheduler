@@ -1,3 +1,4 @@
+pub mod adaptive;
 pub mod offload;
 pub mod scheduler;
 
@@ -78,6 +79,10 @@ impl NodeProfile {
     }
 }
 
+/// Telemetry older than this must not influence a decision. Workers sample every
+/// second and withhold older samples; the master checks again for itself.
+pub const MAX_TELEMETRY_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Dynamic runtime measurements.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeTelemetry {
@@ -129,7 +134,7 @@ impl NodeTelemetry {
 }
 
 /// Classification of computational workloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     CpuBound,

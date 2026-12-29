@@ -2,6 +2,7 @@ pub mod worker {
     tonic::include_proto!("runtime.worker.v1");
 }
 
+mod adaptive;
 mod channel_pool;
 mod control_plane;
 mod db;
@@ -20,19 +21,20 @@ use std::time::Duration;
 use chrono::Utc;
 use db::PersistenceClient;
 use metrics::{ControllerMetrics, DEFAULT_CONTROLLER_METRICS_PORT};
-use predictor::OnnxPredictor;
-use scheduler_core::{SchedulingObjectives, Workload, scheduler::ObjectivePredictor};
+use predictor::PredictorSetup;
+use scheduler_core::{SchedulingObjectives, Workload};
 
 use tokio::sync::mpsc;
 use tonic::transport::Server;
 use uuid::Uuid;
 
+use adaptive::{AdaptiveConfig, AdaptiveScheduler};
 use channel_pool::ChannelPool;
 use control_plane::ControlPlaneApi;
 use job_service::JobApi;
 use offload::{OffloadConfig, OffloadCoordinator, SchedulerSetup};
 use registry::{DEFAULT_HEARTBEAT_INTERVAL_SECONDS, DEFAULT_LEASE_SECONDS, WorkerRegistry};
-use task_loop::{DEFAULT_TASK_RETRY_INTERVAL_SECONDS, ModelIdentity, TaskLoop};
+use task_loop::{DEFAULT_TASK_RETRY_INTERVAL_SECONDS, TaskLoop};
 
 use worker::control_plane_service_server::ControlPlaneServiceServer;
 use worker::job_service_server::JobServiceServer;
@@ -286,13 +288,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let channels = Arc::new(ChannelPool::with_defaults());
 
-    let onnx_predictor = OnnxPredictor::from_env_or_default();
+    let PredictorSetup {
+        predictor,
+        model_identity,
+    } = PredictorSetup::from_env();
     let scheduler = SchedulerSetup {
-        model_identity: onnx_predictor.as_ref().map(|p| ModelIdentity {
-            artifact_path: p.model_path().display().to_string(),
-            sha256: p.model_sha256().to_string(),
-        }),
-        predictor: onnx_predictor.map(|p| Arc::new(p) as Arc<dyn ObjectivePredictor>),
+        predictor,
+        model_identity,
         objectives: SchedulingObjectives {
             execution_time_weight: 0.8,
             energy_weight: 0.1,
@@ -300,6 +302,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     let persistence = PersistenceClient::from_env(Arc::clone(&controller_metrics)).await;
+
+    // Phase 3: what is observed at run time, for tasks and offloaded jobs alike.
+    let adaptive_config = AdaptiveConfig::from_env();
+    println!(
+        "Adaptive scheduling: {}",
+        if adaptive_config.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    let adaptive = Arc::new(AdaptiveScheduler::new(
+        adaptive_config,
+        Arc::clone(&controller_metrics),
+    ));
 
     // Phase 2: jobs owned by workers, offloaded in part to other workers.
     let coordinator = Arc::new(OffloadCoordinator::new(
@@ -309,6 +326,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         persistence.clone(),
         scheduler.clone(),
         OffloadConfig::from_env(),
+        Arc::clone(&adaptive),
     ));
     tokio::spawn(Arc::clone(&coordinator).run_sweeper());
 
@@ -377,6 +395,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         scheduler.model_identity,
         scheduler.objectives,
         retry_interval,
+        adaptive,
     );
     task_loop.run(task_rx).await;
 

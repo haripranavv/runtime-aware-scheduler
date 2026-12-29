@@ -26,7 +26,7 @@ def export_to_onnx(
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint not found at {checkpoint_path}. Run train.py first.")
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     model_cfg = ckpt["config"]
 
     backbone = SchedulerMLP(

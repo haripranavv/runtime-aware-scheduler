@@ -21,6 +21,10 @@ from feature_schema import FEATURE_NAMES, NUM_FEATURES, NUM_TARGETS, TARGET_NAME
 DEFAULT_SEED = 42
 DEFAULT_NUM_SAMPLES = 24_000
 
+# Memory bandwidth is in decimal gigabytes per second, network bandwidth in megabits
+# per second. scheduler-core/src/scheduler.rs must use the same factor.
+BYTES_PER_GIGABYTE = 1_000_000_000.0
+
 
 @dataclass(frozen=True)
 class WorkerArchetype:
@@ -235,7 +239,7 @@ def _compute_synthetic_targets(
         queue_penalty_ms = worker["queue_length"] * 8.0 * (0.5 + worker["cpu_utilization"])
     elif task_kind == "MemoryBound":
         effective_bw = worker["memory_bandwidth_gbps"] * max(0.05, 1.0 - worker["memory_bandwidth_utilization"])
-        base_exec_ms = workload["memory_traffic_bytes"] / (effective_bw * 1_000_000.0) * 1000.0
+        base_exec_ms = workload["memory_traffic_bytes"] / (effective_bw * BYTES_PER_GIGABYTE) * 1000.0
         queue_penalty_ms = worker["queue_length"] * 5.0 * (0.5 + worker["memory_bandwidth_utilization"])
     elif task_kind == "NetworkBound":
         transfer_ms = (workload["input_size_bytes"] * 8.0) / (worker["network_bandwidth_mbps"] * 1_000_000.0) * 1000.0

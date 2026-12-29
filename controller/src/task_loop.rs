@@ -15,25 +15,62 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use scheduler_core::{
-    NodeProfile, NodeTelemetry, SchedulingObjectives, TaskKind, Workload,
+    MAX_TELEMETRY_AGE, NodeProfile, NodeTelemetry, SchedulingObjectives, TaskKind, Workload,
+    adaptive::WorkClass,
     scheduler::{
-        NO_FEASIBLE_WORKERS, ObjectivePredictor, RankingOutcome, WorkerCandidate,
+        NO_FEASIBLE_WORKERS, ObjectivePredictor, WorkerCandidate,
         rank_workers_with_predictor_detailed,
     },
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tonic::Status;
 use tonic::transport::Channel;
 use uuid::Uuid;
 
+use crate::adaptive::{AdaptiveScheduler, Choice};
 use crate::channel_pool::ChannelPool;
 use crate::db::{DecisionRecordEvent, ExecutionCompletedEvent, PersistenceClient};
-use crate::metrics::{ControllerMetrics, task_kind_label};
+use crate::metrics::{ControllerMetrics, prediction_source_label, task_kind_label};
 use crate::registry::{RegisteredWorker, WorkerRegistry};
 use crate::worker::worker_service_client::WorkerServiceClient;
 use crate::worker::{TaskRequest, TaskResponse, TelemetrySnapshot, WorkerStatusRequest};
 
 pub const DEFAULT_TASK_RETRY_INTERVAL_SECONDS: u32 = 5;
+
+/// How long a worker may take to report its telemetry.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A worker with telemetry, and how old that may be at most.
+pub(crate) struct ProbedWorker {
+    pub candidate: WorkerCandidate,
+    /// The sample was not taken before this, by the master's own clock.
+    pub sampled_after: Instant,
+}
+
+/// Bound the time a sample was taken, without knowing the worker's clock.
+///
+/// The worker stated the age after it received the request. Counted back from when
+/// the request was sent, the sample therefore seems older than it is, never younger.
+fn sampled_after(
+    requested_at: Instant,
+    answered_at: Instant,
+    sample_age_ms: Option<u64>,
+) -> Result<Instant, &'static str> {
+    if answered_at.saturating_duration_since(requested_at) > PROBE_TIMEOUT {
+        return Err("the answer came too late");
+    }
+    let age = sample_age_ms.ok_or("the age of its telemetry is unknown; update its agent")?;
+    requested_at
+        .checked_sub(Duration::from_millis(age))
+        .filter(|sampled_after| is_fresh(*sampled_after, answered_at))
+        .ok_or("its telemetry is stale")
+}
+
+/// To be asked immediately before a decision: samples age while others are awaited.
+pub(crate) fn is_fresh(sampled_after: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(sampled_after) <= MAX_TELEMETRY_AGE
+}
 
 /// Which model artifact produced a prediction, recorded with each decision.
 #[derive(Clone)]
@@ -70,7 +107,9 @@ struct PendingTask {
 
 /// A ranking that found at least one feasible worker.
 struct Decision {
-    outcome: RankingOutcome,
+    /// What was ranked.
+    candidates: Vec<WorkerCandidate>,
+    choice: Choice,
     selected_profile: NodeProfile,
     duration_s: f64,
     decided_at: DateTime<Utc>,
@@ -92,6 +131,7 @@ pub struct TaskLoop {
     model_identity: Option<ModelIdentity>,
     objectives: SchedulingObjectives,
     retry_interval: Duration,
+    adaptive: Arc<AdaptiveScheduler>,
     deferred: VecDeque<PendingTask>,
 }
 
@@ -106,6 +146,7 @@ impl TaskLoop {
         model_identity: Option<ModelIdentity>,
         objectives: SchedulingObjectives,
         retry_interval: Duration,
+        adaptive: Arc<AdaptiveScheduler>,
     ) -> Self {
         Self {
             registry,
@@ -116,6 +157,7 @@ impl TaskLoop {
             model_identity,
             objectives,
             retry_interval,
+            adaptive,
             deferred: VecDeque::new(),
         }
     }
@@ -174,7 +216,7 @@ impl TaskLoop {
         };
 
         match self.place(&candidates, &task.workload) {
-            Placement::Ready(decision) => self.dispatch(task, candidates, decision).await,
+            Placement::Ready(decision) => self.dispatch(task, decision).await,
             Placement::Defer(reason) => self.defer(task, reason),
             Placement::Reject(error) => self.reject(&task, error),
         }
@@ -225,7 +267,7 @@ impl TaskLoop {
             self.deferred.len()
         );
 
-        self.dispatch(task, candidates, decision).await;
+        self.dispatch(task, decision).await;
         true
     }
 
@@ -267,20 +309,45 @@ impl TaskLoop {
     ///
     /// Hardware profiles come from what each worker reported at registration.
     /// Telemetry is read from each worker at decision time over a reused channel.
-    async fn collect_candidates(&self) -> Result<Vec<WorkerCandidate>, DeferReason> {
+    async fn collect_candidates(&self) -> Result<Vec<ProbedWorker>, DeferReason> {
         let workers = self.registry.schedulable(Utc::now()).await;
 
         if workers.is_empty() {
             return Err(DeferReason::WorkerUnavailable);
         }
 
-        let mut candidates = Vec::new();
-
+        // All at once, so that a slow worker does not let the samples of the
+        // others grow old.
+        let mut probes = JoinSet::new();
         for registered in workers {
-            if let Some(candidate) = probe_worker(&self.channels, &registered).await {
-                candidates.push(candidate);
+            let channels = Arc::clone(&self.channels);
+            probes.spawn(async move {
+                let started = Instant::now();
+                let probe = probe_worker(&channels, &registered);
+                let answer = tokio::time::timeout(PROBE_TIMEOUT, probe).await;
+                if answer.is_err() {
+                    eprintln!(
+                        "Ignoring {}: no telemetry in time",
+                        registered.profile.worker_id
+                    );
+                }
+                let probed = answer.ok()??;
+                Some((probed, started.elapsed().as_secs_f64() * 1000.0))
+            });
+        }
+        let mut candidates = Vec::new();
+        while let Some(joined) = probes.join_next().await {
+            if let Ok(Some((probed, rtt_ms))) = joined {
+                self.adaptive
+                    .observe_link(&probed.candidate.telemetry, rtt_ms);
+                candidates.push(probed);
             }
         }
+        // Completion order is random; ranking ties must not be.
+        candidates.sort_by(|a, b| {
+            let id = |p: &ProbedWorker| p.candidate.profile.worker_id.clone();
+            id(a).cmp(&id(b))
+        });
 
         if candidates.is_empty() {
             return Err(DeferReason::TelemetryUnusable);
@@ -289,10 +356,19 @@ impl TaskLoop {
         Ok(candidates)
     }
 
-    fn place(&self, candidates: &[WorkerCandidate], workload: &Workload) -> Placement {
+    /// Rank those of `probed` whose telemetry is fresh at this moment.
+    fn place(&self, probed: &[ProbedWorker], workload: &Workload) -> Placement {
         let decision_start = Instant::now();
+        let candidates: Vec<_> = probed
+            .iter()
+            .filter(|p| is_fresh(p.sampled_after, decision_start))
+            .map(|p| p.candidate.clone())
+            .collect();
+        if candidates.is_empty() {
+            return Placement::Defer(DeferReason::TelemetryUnusable);
+        }
         let outcome = match rank_workers_with_predictor_detailed(
-            candidates,
+            &candidates,
             workload,
             self.objectives,
             self.predictor.as_deref(),
@@ -301,9 +377,12 @@ impl TaskLoop {
             Err(NO_FEASIBLE_WORKERS) => return Placement::Defer(DeferReason::Infeasible),
             Err(error) => return Placement::Reject(error),
         };
+        let choice = self
+            .adaptive
+            .choose(&candidates, outcome, workload, self.objectives);
         let duration_s = decision_start.elapsed().as_secs_f64();
 
-        let selected_profile = outcome.estimates.first().and_then(|selected| {
+        let selected_profile = choice.outcome.estimates.first().and_then(|selected| {
             candidates
                 .iter()
                 .find(|c| c.profile.worker_id == selected.worker_id)
@@ -312,7 +391,8 @@ impl TaskLoop {
 
         match selected_profile {
             Some(selected_profile) => Placement::Ready(Decision {
-                outcome,
+                candidates,
+                choice,
                 selected_profile,
                 duration_s,
                 decided_at: Utc::now(),
@@ -321,18 +401,19 @@ impl TaskLoop {
         }
     }
 
-    async fn dispatch(
-        &mut self,
-        task: PendingTask,
-        candidates: Vec<WorkerCandidate>,
-        decision: Decision,
-    ) {
+    async fn dispatch(&mut self, task: PendingTask, decision: Decision) {
         let Decision {
-            outcome,
+            candidates,
+            choice,
             selected_profile,
             duration_s,
             decided_at,
         } = decision;
+        let Choice {
+            outcome,
+            predicted,
+            selection,
+        } = choice;
         let selected_worker_id = selected_profile.worker_id.clone();
         let task_kind = task.workload.task_kind;
 
@@ -345,7 +426,10 @@ impl TaskLoop {
             submitted_at,
         } = task;
 
-        println!("\nWORKER RANKINGS");
+        println!(
+            "\nWORKER RANKINGS (predictor: {}; adjusted by feedback)",
+            prediction_source_label(outcome.source)
+        );
 
         for estimate in &outcome.estimates {
             println!(
@@ -360,20 +444,29 @@ impl TaskLoop {
 
         self.metrics.record_scheduling_decision(
             task_kind,
-            &outcome.estimates[0],
+            &predicted[0],
             outcome.source,
             outcome.fallback_reason,
             duration_s,
         );
 
         let decision_uuid = Uuid::new_v4();
+        let class = WorkClass::Task(task_kind, outcome.source);
+        let predicted_ms = predicted[0].execution_time_ms;
+        let adjusted_ms = outcome.estimates[0].execution_time_ms;
+        let cpu_utilization = candidates
+            .iter()
+            .find(|c| c.profile.worker_id == selected_worker_id)
+            .map_or(0.0, |c| c.telemetry.cpu_utilization);
         self.persistence.try_enqueue_decision(DecisionRecordEvent {
             decision_uuid,
             workload: workload.clone(),
             submitted_at,
             decided_at,
             candidates,
+            predicted,
             rankings: outcome.estimates,
+            selection_reason: selection.as_str(),
             prediction_source: outcome.source,
             fallback_reason: outcome.fallback_reason,
             model_artifact_path: self
@@ -385,7 +478,10 @@ impl TaskLoop {
             decision_latency_ms: duration_s * 1000.0,
         });
 
-        println!("\nSELECTED WORKER: {selected_worker_id}");
+        println!(
+            "\nSELECTED WORKER: {selected_worker_id} ({})",
+            selection.as_str()
+        );
 
         let dispatch_channel = match self
             .channels
@@ -395,6 +491,7 @@ impl TaskLoop {
             Ok(channel) => channel,
             Err(error) => {
                 eprintln!("Could not open channel to {selected_worker_id}: {error}");
+                self.adaptive.forget_selection(&selected_worker_id);
                 self.metrics
                     .record_task_completed(task_kind, &selected_worker_id, false);
                 return;
@@ -408,6 +505,28 @@ impl TaskLoop {
                     &selected_worker_id,
                     response.success,
                 );
+                if response.success {
+                    let actual_ms = response.execution_time_ms;
+                    for (estimate, estimated_ms) in
+                        [("predicted", predicted_ms), ("adjusted", adjusted_ms)]
+                    {
+                        self.metrics.record_prediction_ratio(
+                            "task",
+                            estimate,
+                            estimated_ms,
+                            actual_ms,
+                        );
+                    }
+                    self.adaptive.observe_execution(
+                        &selected_worker_id,
+                        class,
+                        predicted_ms,
+                        actual_ms,
+                        cpu_utilization,
+                    );
+                } else {
+                    self.adaptive.forget_selection(&selected_worker_id);
+                }
                 self.persistence
                     .try_enqueue_execution(ExecutionCompletedEvent {
                         requested_decision_uuid: decision_uuid,
@@ -432,6 +551,7 @@ impl TaskLoop {
             Err(error) => {
                 self.metrics
                     .record_task_completed(task_kind, &selected_worker_id, false);
+                self.adaptive.forget_selection(&selected_worker_id);
                 self.persistence
                     .try_enqueue_execution(ExecutionCompletedEvent {
                         requested_decision_uuid: decision_uuid,
@@ -456,7 +576,7 @@ impl TaskLoop {
 pub(crate) async fn probe_worker(
     channels: &ChannelPool,
     registered: &RegisteredWorker,
-) -> Option<WorkerCandidate> {
+) -> Option<ProbedWorker> {
     let worker_id = registered.profile.worker_id.as_str();
     let uri = registered.endpoint.grpc_uri();
 
@@ -468,10 +588,21 @@ pub(crate) async fn probe_worker(
         }
     };
 
+    let requested_at = Instant::now();
     let t = match collect_telemetry(channel, worker_id).await {
         Ok(t) => t,
         Err(error) => {
             eprintln!("Could not collect {worker_id}: {error}");
+            return None;
+        }
+    };
+
+    // Checked here as well as by the caller's timeout, which lets an answer pass
+    // that is found together with the expiry.
+    let sampled_after = match sampled_after(requested_at, Instant::now(), t.sample_age_ms) {
+        Ok(time) => time,
+        Err(reason) => {
+            eprintln!("Ignoring {worker_id}: {reason}");
             return None;
         }
     };
@@ -505,9 +636,12 @@ pub(crate) async fn probe_worker(
     }
 
     println!("Collected telemetry: {worker_id}");
-    Some(WorkerCandidate {
-        profile: registered.profile.clone(),
-        telemetry,
+    Some(ProbedWorker {
+        candidate: WorkerCandidate {
+            profile: registered.profile.clone(),
+            telemetry,
+        },
+        sampled_after,
     })
 }
 
@@ -560,6 +694,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tonic::{Request, Response};
 
+    use crate::adaptive::AdaptiveConfig;
     use crate::registry::{ProfileProvenance, WorkerEndpoint};
     use crate::worker::worker_service_server::{WorkerService, WorkerServiceServer};
     use crate::worker::{
@@ -575,6 +710,10 @@ mod tests {
     struct StubWorker {
         executed: Arc<Mutex<Vec<String>>>,
         memory_utilization: Arc<Mutex<f64>>,
+        cpu_utilization: Arc<Mutex<f64>>,
+        execution_time_ms: Arc<Mutex<f64>>,
+        telemetry_delay: Duration,
+        sample_age_ms: Arc<Mutex<Option<u64>>>,
         execution_succeeds: bool,
     }
 
@@ -583,6 +722,10 @@ mod tests {
             Self {
                 executed: Arc::default(),
                 memory_utilization: Arc::new(Mutex::new(0.2)),
+                cpu_utilization: Arc::new(Mutex::new(0.2)),
+                execution_time_ms: Arc::new(Mutex::new(1.0)),
+                telemetry_delay: Duration::ZERO,
+                sample_age_ms: Arc::new(Mutex::new(Some(0))),
                 execution_succeeds: true,
             }
         }
@@ -610,10 +753,11 @@ mod tests {
             &self,
             request: Request<WorkerStatusRequest>,
         ) -> Result<Response<TelemetrySnapshot>, Status> {
+            tokio::time::sleep(self.telemetry_delay).await;
             Ok(Response::new(TelemetrySnapshot {
                 worker_id: request.into_inner().worker_id,
                 available: true,
-                cpu_utilization: 0.2,
+                cpu_utilization: *self.cpu_utilization.lock().unwrap(),
                 memory_utilization: *self.memory_utilization.lock().unwrap(),
                 memory_bandwidth_utilization: 0.1,
                 gpu_utilization: 0.0,
@@ -621,6 +765,7 @@ mod tests {
                 network_bandwidth_mbps: 800.0,
                 queue_length: 0,
                 estimated_power_watts: 60.0,
+                sample_age_ms: *self.sample_age_ms.lock().unwrap(),
             }))
         }
 
@@ -633,7 +778,7 @@ mod tests {
             Ok(Response::new(TaskResponse {
                 task_id,
                 success: self.execution_succeeds,
-                execution_time_ms: 1.0,
+                execution_time_ms: *self.execution_time_ms.lock().unwrap(),
                 estimated_energy_joules: 0.1,
                 message: "stub".into(),
             }))
@@ -702,6 +847,10 @@ mod tests {
                     network_weight: 0.1,
                 },
                 retry_interval,
+                Arc::new(AdaptiveScheduler::new(
+                    AdaptiveConfig::default(),
+                    Arc::clone(&metrics),
+                )),
             );
             Self {
                 registry,
@@ -947,6 +1096,165 @@ mod tests {
 
         wait_until("CPU task", || healthy.executed() == ["cpu-1"]).await;
         assert!(faulty.executed().is_empty());
+    }
+
+    /// Run one CPU task and return which of the two workers got it.
+    async fn next_choice(harness: &Harness, a: &StubWorker, b: &StubWorker) -> &'static str {
+        let count = || (a.executed().len(), b.executed().len());
+        let before = count();
+        let id = format!("cpu-{}", before.0 + before.1);
+        harness.submit(&id, TaskKind::CpuBound).await;
+        wait_until("the task", || count() != before).await;
+        // Its result has to be processed before the next one is ranked.
+        let done = (before.0 + before.1 + 1) as f64;
+        wait_until("its result", || {
+            ["a", "b"]
+                .iter()
+                .map(|w| {
+                    harness.metric(&format!(
+                r#"tasks_completed_total{{status="success",task_kind="cpu_bound",worker_id="{w}"}}"#
+            ))
+                })
+                .sum::<f64>()
+                == done
+        })
+        .await;
+        if count().0 > before.0 { "a" } else { "b" }
+    }
+
+    #[tokio::test]
+    async fn fluctuating_load_does_not_cause_oscillation_but_overload_does_move_tasks() {
+        let harness = Harness::start(NEVER);
+        let (a, b) = (StubWorker::new(), StubWorker::new());
+        harness.register("a", false, &a).await;
+        harness.register("b", false, &b).await;
+        // Execution takes what was predicted, so only the load differs.
+        for worker in [&a, &b] {
+            *worker.execution_time_ms.lock().unwrap() = 156.0;
+        }
+
+        let first = next_choice(&harness, &a, &b).await;
+        for round in 0..10 {
+            let (load_a, load_b) = if round % 2 == 0 {
+                (0.20, 0.24)
+            } else {
+                (0.24, 0.20)
+            };
+            *a.cpu_utilization.lock().unwrap() = load_a;
+            *b.cpu_utilization.lock().unwrap() = load_b;
+            assert_eq!(next_choice(&harness, &a, &b).await, first, "round {round}");
+        }
+        assert!(harness.metric(r#"selections_total{reason="kept_incumbent"}"#) >= 4.0);
+
+        // Which one comes first depends on the round trips, so overload that one.
+        let (incumbent, other, other_id) = match first {
+            "a" => (&a, &b, "b"),
+            _ => (&b, &a, "a"),
+        };
+        *incumbent.cpu_utilization.lock().unwrap() = 0.95;
+        *other.cpu_utilization.lock().unwrap() = 0.20;
+        assert_eq!(next_choice(&harness, &a, &b).await, other_id);
+        assert_eq!(
+            harness.metric(r#"selections_total{reason="switched"}"#),
+            1.0
+        );
+    }
+
+    /// Equal on paper, but "a" is much slower than its telemetry suggests.
+    #[tokio::test]
+    async fn feedback_moves_tasks_away_from_a_worker_slower_than_predicted() {
+        let harness = Harness::start(NEVER);
+        let (a, b) = (StubWorker::new(), StubWorker::new());
+        *a.execution_time_ms.lock().unwrap() = 900.0;
+        *b.execution_time_ms.lock().unwrap() = 150.0;
+        *b.cpu_utilization.lock().unwrap() = 0.25;
+        harness.register("a", false, &a).await;
+        harness.register("b", false, &b).await;
+
+        assert_eq!(
+            next_choice(&harness, &a, &b).await,
+            "a",
+            "nothing known yet"
+        );
+        // Until "b" has run, it is assumed to be as slow as "a".
+        *a.cpu_utilization.lock().unwrap() = 0.6;
+        assert_eq!(next_choice(&harness, &a, &b).await, "b");
+        *a.cpu_utilization.lock().unwrap() = 0.2;
+        for _ in 0..4 {
+            assert_eq!(next_choice(&harness, &a, &b).await, "b");
+        }
+    }
+
+    #[tokio::test]
+    async fn telemetry_that_arrives_too_late_is_not_used() {
+        let harness = Harness::start(NEVER);
+        let late = StubWorker {
+            telemetry_delay: PROBE_TIMEOUT * 5,
+            ..StubWorker::new()
+        };
+        let prompt = StubWorker::new();
+        harness.register("late", false, &late).await;
+        harness.register("prompt", false, &prompt).await;
+        harness.submit("cpu-1", TaskKind::CpuBound).await;
+        wait_until("CPU task", || prompt.executed() == ["cpu-1"]).await;
+        assert!(late.executed().is_empty());
+    }
+
+    #[test]
+    fn the_age_of_a_sample_is_never_understated() {
+        let requested = Instant::now() + Duration::from_secs(60);
+        let after = |ms| requested + Duration::from_millis(ms);
+        let limit = MAX_TELEMETRY_AGE.as_millis() as u64;
+
+        let time = sampled_after(requested, after(200), Some(1_000)).unwrap();
+        assert_eq!(time, requested - Duration::from_secs(1));
+        // It goes on aging while the master is busy with something else.
+        assert!(is_fresh(time, after(limit - 1_000)));
+        assert!(!is_fresh(time, after(limit - 999)));
+
+        assert!(sampled_after(requested, after(0), Some(limit)).is_ok());
+        // The way back counts, although the worker thought the sample was fresh.
+        assert!(sampled_after(requested, after(200), Some(limit - 100)).is_err());
+        assert!(sampled_after(requested, after(0), Some(u64::MAX)).is_err());
+        assert!(sampled_after(requested, after(0), None).is_err());
+        let late = PROBE_TIMEOUT.as_millis() as u64 + 1;
+        assert!(sampled_after(requested, after(late), Some(0)).is_err());
+    }
+
+    #[tokio::test]
+    async fn workers_without_fresh_telemetry_are_passed_over_until_they_recover() {
+        // Stale, stale on arrival after a slow answer, and of unknown age.
+        for (age, delay_ms) in [(Some(6_000), 0), (Some(4_900), 200), (None, 0)] {
+            let harness = Harness::start(Duration::from_millis(20));
+            let stale = StubWorker {
+                telemetry_delay: Duration::from_millis(delay_ms),
+                ..StubWorker::new()
+            };
+            *stale.sample_age_ms.lock().unwrap() = age;
+            harness.register("a-stale", false, &stale).await;
+
+            // Alone, it leaves the task waiting instead of getting it.
+            harness.submit("cpu-1", TaskKind::CpuBound).await;
+            harness.wait_for_metric(CPU_PENDING, 1.0).await;
+            let deferred =
+                r#"tasks_deferred_total{reason="no_usable_telemetry",task_kind="cpu_bound"}"#;
+            assert_eq!(harness.metric(deferred), 1.0);
+
+            // The scheduler goes on with the others.
+            let healthy = StubWorker::new();
+            let token = harness.register("b-healthy", false, &healthy).await;
+            wait_until("the healthy worker", || healthy.executed() == ["cpu-1"]).await;
+            assert!(stale.executed().is_empty());
+
+            harness
+                .registry
+                .heartbeat("b-healthy", &token.to_string(), false, 0, Utc::now())
+                .await
+                .unwrap();
+            *stale.sample_age_ms.lock().unwrap() = Some(0);
+            harness.submit("cpu-2", TaskKind::CpuBound).await;
+            wait_until("recovery", || stale.executed() == ["cpu-2"]).await;
+        }
     }
 
     #[tokio::test]

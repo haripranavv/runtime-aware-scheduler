@@ -2,6 +2,11 @@ use crate::{NodeProfile, NodeTelemetry, SchedulingObjectives, TaskKind, Workload
 
 pub const FEATURE_DIM: usize = 27;
 
+/// Memory bandwidth is given in decimal gigabytes per second. Network bandwidth, in
+/// contrast, is in megabits per second. `models/dataset/dataset_generation.py` must
+/// use the same factor.
+const BYTES_PER_GIGABYTE: f64 = 1e9;
+
 /// Returned when every candidate was excluded by the feasibility rules. Unlike the
 /// other ranking errors this one can clear once different workers are available.
 pub const NO_FEASIBLE_WORKERS: &str = "No feasible workers available";
@@ -31,6 +36,30 @@ pub trait ObjectivePredictor: Send + Sync {
         telemetry: &NodeTelemetry,
         workload: &Workload,
     ) -> Result<PredictionOutput, String>;
+
+    /// False if a predictor was requested but cannot be used at all.
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+/// Stands in for a requested model that could not be loaded, so that its absence
+/// is reported as a fallback and not mistaken for a choice of the heuristic.
+pub struct UnavailableModel;
+
+impl ObjectivePredictor for UnavailableModel {
+    fn predict(
+        &self,
+        _: &NodeProfile,
+        _: &NodeTelemetry,
+        _: &Workload,
+    ) -> Result<PredictionOutput, String> {
+        Err("the requested model could not be loaded".into())
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
 }
 
 /// Extracts the canonical 27-element feature vector expected by the ONNX MLP.
@@ -194,7 +223,8 @@ fn filter_feasible_candidates<'a>(
     Ok(feasible)
 }
 
-fn finalize_rankings(
+/// Score estimates against each other and sort them, best first.
+pub fn rescore(
     mut estimates: Vec<WorkerEstimate>,
     objectives: SchedulingObjectives,
 ) -> Vec<WorkerEstimate> {
@@ -289,7 +319,8 @@ pub fn estimate_execution_time(
             let effective_bandwidth = profile.memory_bandwidth_gbps
                 * (1.0 - telemetry.memory_bandwidth_utilization).max(0.05);
 
-            workload.memory_traffic_bytes as f64 / (effective_bandwidth * 1_000_000.0) * 1000.0
+            workload.memory_traffic_bytes as f64 / (effective_bandwidth * BYTES_PER_GIGABYTE)
+                * 1000.0
         }
 
         TaskKind::NetworkBound => {
@@ -448,9 +479,12 @@ pub fn rank_workers(
     Ok(estimates)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PredictionSource {
     Model,
+    /// The heuristic, as configured.
+    Heuristic,
+    /// The heuristic, because the requested model could not be used.
     HeuristicFallback,
 }
 
@@ -478,6 +512,8 @@ pub struct RankingOutcome {
     pub fallback_reason: Option<FallbackReason>,
 }
 
+/// Rank workers by the estimates of `predictor`, or of the heuristic if there is
+/// none. The heuristic also takes over whenever the predictor fails.
 pub fn rank_workers_with_predictor_detailed(
     candidates: &[WorkerCandidate],
     workload: &Workload,
@@ -490,7 +526,8 @@ pub fn rank_workers_with_predictor_detailed(
     // fails or yields invalid values, fall back to heuristic estimates for all
     // candidates so prediction sources are never mixed within one ranking.
     let (predictions, fallback_reason) = match predictor {
-        None => (None, Some(FallbackReason::ModelUnavailable)),
+        None => (None, None),
+        Some(model) if !model.is_available() => (None, Some(FallbackReason::ModelUnavailable)),
         Some(model) => {
             let mut outputs = Vec::with_capacity(feasible.len());
             let mut reason = None;
@@ -517,8 +554,10 @@ pub fn rank_workers_with_predictor_detailed(
 
     let source = if predictions.is_some() {
         PredictionSource::Model
-    } else {
+    } else if fallback_reason.is_some() {
         PredictionSource::HeuristicFallback
+    } else {
+        PredictionSource::Heuristic
     };
 
     let estimates = feasible
@@ -543,7 +582,7 @@ pub fn rank_workers_with_predictor_detailed(
         .collect();
 
     Ok(RankingOutcome {
-        estimates: finalize_rankings(estimates, objectives),
+        estimates: rescore(estimates, objectives),
         source,
         fallback_reason,
     })
@@ -753,6 +792,51 @@ mod tests {
         assert_eq!(selected.worker_id, "fast-memory");
     }
 
+    /// Reference values worked out by hand, not with the code under test.
+    #[test]
+    fn memory_bound_estimate_matches_hand_calculation() {
+        // 40 GB/s, 20 % in use, leaves 32e9 B/s. 100e6 B / 32e9 B/s = 0.003125 s.
+        let mut worker = candidate("w", 8, false, true);
+        let mut task = workload(TaskKind::MemoryBound);
+        let estimate = |worker: &WorkerCandidate, task: &Workload| {
+            heuristic_estimate(&worker.profile, &worker.telemetry, task)
+        };
+        let usual = estimate(&worker, &task);
+        assert!((usual.execution_time_ms - 3.125).abs() < 1e-9, "{usual:?}");
+        // 50 W * 0.003125 s
+        assert!((usual.energy_joules - 0.156_25).abs() < 1e-9, "{usual:?}");
+
+        // By definition, 1 GB at 1 GB/s takes one second.
+        worker.profile.memory_bandwidth_gbps = 1.0;
+        worker.telemetry.memory_bandwidth_utilization = 0.0;
+        task.memory_traffic_bytes = 1_000_000_000;
+        let second = estimate(&worker, &task);
+        assert!(
+            (second.execution_time_ms - 1000.0).abs() < 1e-9,
+            "{second:?}"
+        );
+
+        // At least 5 % of the bandwidth is assumed to be left: 1 GB at 0.05 GB/s.
+        worker.telemetry.memory_bandwidth_utilization = 1.0;
+        let saturated = estimate(&worker, &task);
+        assert!(
+            (saturated.execution_time_ms - 20_000.0).abs() < 1e-6,
+            "{saturated:?}"
+        );
+    }
+
+    /// Network bandwidth is in megabits and must not follow the memory formula.
+    #[test]
+    fn network_estimate_matches_hand_calculation() {
+        // 1e6 B * 8 = 8e6 bit; 8e6 / 1000e6 bit/s = 8 ms, plus 2 ms latency.
+        let worker = candidate("w", 8, false, true);
+        let mut task = workload(TaskKind::NetworkBound);
+        task.input_size_bytes = 1_000_000;
+        let estimate = heuristic_estimate(&worker.profile, &worker.telemetry, &task);
+        assert!((estimate.execution_time_ms - 10.0).abs() < 1e-9);
+        assert!((estimate.network_overhead_ms - 10.0).abs() < 1e-9);
+    }
+
     #[test]
     fn memory_contention_affects_execution_time() {
         let mut low_contention = candidate("low-contention", 8, false, true);
@@ -934,7 +1018,13 @@ mod tests {
         let w = workload(TaskKind::CpuBound);
         let obj = time_only_objectives();
 
-        let no_model = rank_workers_with_predictor_detailed(&candidates, &w, obj, None).unwrap();
+        let chosen = rank_workers_with_predictor_detailed(&candidates, &w, obj, None).unwrap();
+        assert_eq!(chosen.source, PredictionSource::Heuristic);
+        assert_eq!(chosen.fallback_reason, None);
+
+        let no_model =
+            rank_workers_with_predictor_detailed(&candidates, &w, obj, Some(&UnavailableModel))
+                .unwrap();
         assert_eq!(no_model.source, PredictionSource::HeuristicFallback);
         assert_eq!(
             no_model.fallback_reason,

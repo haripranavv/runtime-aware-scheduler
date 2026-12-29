@@ -28,6 +28,7 @@ pub fn task_kind_label(kind: TaskKind) -> &'static str {
 pub fn prediction_source_label(source: PredictionSource) -> &'static str {
     match source {
         PredictionSource::Model => "onnx",
+        PredictionSource::Heuristic => "heuristic",
         PredictionSource::HeuristicFallback => "heuristic_fallback",
     }
 }
@@ -71,6 +72,15 @@ pub struct ControllerMetrics {
     subtask_attempt_failures_total: CounterVec,
     subtask_results_total: CounterVec,
     job_calls_refused_total: CounterVec,
+
+    // Phase 3: adaptive scheduling.
+    selections_total: CounterVec,
+    prediction_ratio: HistogramVec,
+    worker_effective_latency_ms: GaugeVec,
+    worker_effective_bandwidth_mbps: GaugeVec,
+    stragglers_total: CounterVec,
+    backups_total: CounterVec,
+    placement_reviews_total: CounterVec,
 }
 
 impl ControllerMetrics {
@@ -292,6 +302,64 @@ impl ControllerMetrics {
             &["reason"],
         )?;
 
+        let selections_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_selections_total",
+                "Workers selected for tasks, by why the selected one was selected",
+            ),
+            &["reason"],
+        )?;
+        let prediction_ratio = HistogramVec::new(
+            HistogramOpts::new(
+                "scheduler_controller_prediction_ratio",
+                "Reported execution time divided by the estimated one, before (predicted) and after (adjusted) feedback",
+            )
+            .buckets(vec![0.01, 0.1, 0.25, 0.5, 0.8, 1.25, 2.0, 4.0, 10.0, 100.0]),
+            &["work", "estimate"],
+        )?;
+        let worker_effective_latency_ms = GaugeVec::new(
+            Opts::new(
+                "scheduler_controller_worker_effective_latency_ms",
+                "One-way latency assumed for a worker: reported, or half the observed round trip if longer",
+            ),
+            &["worker_id"],
+        )?;
+        let worker_effective_bandwidth_mbps = GaugeVec::new(
+            Opts::new(
+                "scheduler_controller_worker_effective_bandwidth_mbps",
+                "Bandwidth assumed for a worker: reported, or the observed throughput if lower",
+            ),
+            &["worker_id"],
+        )?;
+        let stragglers_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_stragglers_total",
+                "Subtask attempts that took conspicuously long",
+            ),
+            &["worker_id"],
+        )?;
+        let backups_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_backups_total",
+                "Backup attempts for stragglers, by what became of them",
+            ),
+            &["result"],
+        )?;
+        let placement_reviews_total = CounterVec::new(
+            Opts::new(
+                "scheduler_controller_placement_reviews_total",
+                "Planned placements reviewed because conditions had deteriorated, by outcome",
+            ),
+            &["outcome"],
+        )?;
+
+        registry.register(Box::new(selections_total.clone()))?;
+        registry.register(Box::new(prediction_ratio.clone()))?;
+        registry.register(Box::new(worker_effective_latency_ms.clone()))?;
+        registry.register(Box::new(worker_effective_bandwidth_mbps.clone()))?;
+        registry.register(Box::new(stragglers_total.clone()))?;
+        registry.register(Box::new(backups_total.clone()))?;
+        registry.register(Box::new(placement_reviews_total.clone()))?;
         registry.register(Box::new(jobs_planned_total.clone()))?;
         registry.register(Box::new(jobs_finished_total.clone()))?;
         registry.register(Box::new(jobs_active.clone()))?;
@@ -355,7 +423,58 @@ impl ControllerMetrics {
             subtask_attempt_failures_total,
             subtask_results_total,
             job_calls_refused_total,
+            selections_total,
+            prediction_ratio,
+            worker_effective_latency_ms,
+            worker_effective_bandwidth_mbps,
+            stragglers_total,
+            backups_total,
+            placement_reviews_total,
         })
+    }
+
+    pub fn record_selection(&self, reason: &str) {
+        self.selections_total.with_label_values(&[reason]).inc();
+    }
+
+    /// Compare a reported duration with an estimate. `work` is `task` or
+    /// `subtask`; `estimate` is `predicted` or `adjusted`.
+    pub fn record_prediction_ratio(
+        &self,
+        work: &str,
+        estimate: &str,
+        estimated_ms: f64,
+        actual_ms: f64,
+    ) {
+        let ratio = actual_ms / estimated_ms;
+        if estimated_ms > 0.0 && ratio.is_finite() {
+            self.prediction_ratio
+                .with_label_values(&[work, estimate])
+                .observe(ratio);
+        }
+    }
+
+    pub fn set_effective_link(&self, worker_id: &str, latency_ms: f64, bandwidth_mbps: f64) {
+        self.worker_effective_latency_ms
+            .with_label_values(&[worker_id])
+            .set(latency_ms);
+        self.worker_effective_bandwidth_mbps
+            .with_label_values(&[worker_id])
+            .set(bandwidth_mbps);
+    }
+
+    pub fn record_straggler(&self, worker_id: &str) {
+        self.stragglers_total.with_label_values(&[worker_id]).inc();
+    }
+
+    pub fn record_backup(&self, result: &str) {
+        self.backups_total.with_label_values(&[result]).inc();
+    }
+
+    pub fn record_placement_review(&self, outcome: &str) {
+        self.placement_reviews_total
+            .with_label_values(&[outcome])
+            .inc();
     }
 
     pub fn record_job_planned(&self, offloaded: bool, reason: &str) {
