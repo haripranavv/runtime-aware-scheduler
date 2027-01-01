@@ -3,8 +3,9 @@
 #   docker build --target controller   -t runtime-aware-scheduler/controller .
 #   docker build --target worker-agent -t runtime-aware-scheduler/worker-agent .
 #
-# Real workers are not containerized: they read CPU and memory through Windows,
-# and a container would hide the hardware they are meant to represent.
+# Real workers are not containerized: they read CPU and memory from the operating
+# system (Windows or Linux), and a container would hide the hardware they are meant
+# to represent.
 
 # Nothing is installed from package servers: the full Rust image has the C++ tools
 # that ONNX Runtime needs, and the Debian image has the C++ library.
