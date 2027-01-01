@@ -1,0 +1,82 @@
+# program sha256 313e375b7bb82d7652afb031d5cd8c4523250547f9e18202c3086174ef3f928f
+00:18:22.125 RUNTIME-AWARE MULTI-OBJECTIVE SCHEDULER
+00:18:22.125 ======================================
+00:18:22.132 Dynamic scheduling mode: ACTIVE
+00:18:22.132 Predictor: heuristic
+00:18:22.132 DATABASE_URL is not set; PostgreSQL persistence is disabled (scheduling remains active).
+00:18:22.132 Adaptive scheduling: enabled
+00:18:22.136 Worker lease: 15s, heartbeat interval: 5s
+00:18:22.138 Awaiting dynamic worker registrations.
+00:18:22.138 Master control plane listening on 0.0.0.0:50060
+00:18:22.139 Controller run: 20270101T184822Z-f6c462aefb69
+00:18:22.140 Synthetic task producer: disabled
+00:18:22.141 Controller Prometheus metrics listening on http://127.0.0.1:9090/metrics
+00:18:51.123 [REGISTRY] No workers registered yet.
+00:19:21.127 [REGISTRY] No workers registered yet.
+00:19:51.129 [REGISTRY] No workers registered yet.
+00:20:21.136 [REGISTRY] No workers registered yet.
+00:20:51.125 [REGISTRY] No workers registered yet.
+00:21:21.124 [REGISTRY] No workers registered yet.
+00:21:32.280 [CONTROL-PLANE] Registered laptop-b (Real) at http://192.0.2.2:50051 [new] agent=0.1.0 cores=8 memory_mb=6618
+00:21:32.280 [CONTROL-PLANE] laptop-b profile values NOT measured on that machine: memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:21:51.121 [REGISTRY] 1 worker(s) known, no pooled channels yet:
+00:21:51.128   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:21:51.130       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:22:21.123 [REGISTRY] 1 worker(s) known, no pooled channels yet:
+00:22:21.123   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:22:21.123       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:22:51.127 [REGISTRY] 1 worker(s) known, no pooled channels yet:
+00:22:51.133   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:22:51.145       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:23:04.702 [CONTROL-PLANE] Registered origin (Real) at http://192.0.2.1:50054 [new] agent=0.1.0 cores=16 memory_mb=16091
+00:23:04.704 [CONTROL-PLANE] origin profile values NOT measured on that machine: memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:23:09.869 Collected telemetry: origin
+00:23:10.065 Collected telemetry: laptop-b
+00:23:10.065 [JOB] job-609b8b10299445ec80e84f25a8194212 candidate origin: whole job 24603 ms, 1893.8 J (estimates before feedback) at cpu=0.20 rtt=1.7ms score=0.1000 predictor=heuristic
+00:23:10.065 [JOB] job-609b8b10299445ec80e84f25a8194212 candidate laptop-b: whole job 39655 ms, 1930.1 J (estimates before feedback) at cpu=0.00 rtt=204.5ms score=0.9000 predictor=heuristic
+00:23:10.079 [JOB] job-609b8b10299445ec80e84f25a8194212 from origin: OFFLOAD (beneficial) local_records=12415 remote_records=[laptop-b:7585] estimated local=24603ms offload=15272ms network=231ms benefit=0.302
+00:23:10.081 Collected telemetry: laptop-b
+00:23:10.263 [SUBTASK] job-609b8b10299445ec80e84f25a8194212/0000 ranked by predictor: heuristic
+00:23:10.263 [SUBTASK] job-609b8b10299445ec80e84f25a8194212/0000 assigned to laptop-b (attempt 1)
+00:23:18.271 [SUBTASK] job-609b8b10299445ec80e84f25a8194212/0000 completed by laptop-b in 7980.4 ms
+00:23:21.121 [REGISTRY] 2 worker(s) known, 2 pooled channel(s):
+00:23:21.121   origin         LIVE         grpc=http://192.0.2.1:50054 metrics=http://192.0.2.1:51054/metrics agent=0.1.0 last_heartbeat=1s ago
+00:23:21.123       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:23:21.124   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:23:21.124       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:23:25.942 [JOB] job-609b8b10299445ec80e84f25a8194212 JOB_STATE_COMPLETED by origin: total=16238ms recovered_by_origin=0 result_sha256=6f6699c7249929dc 
+00:23:51.124 [REGISTRY] 2 worker(s) known, 2 pooled channel(s):
+00:23:51.124   origin         LIVE         grpc=http://192.0.2.1:50054 metrics=http://192.0.2.1:51054/metrics agent=0.1.0 last_heartbeat=1s ago
+00:23:51.124       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:23:51.124   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:23:51.124       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:24:21.133 [REGISTRY] 2 worker(s) known, 2 pooled channel(s):
+00:24:21.137   origin         LIVE         grpc=http://192.0.2.1:50054 metrics=http://192.0.2.1:51054/metrics agent=0.1.0 last_heartbeat=1s ago
+00:24:21.139       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:24:21.168   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:24:21.170       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:24:51.129 [REGISTRY] 2 worker(s) known, 2 pooled channel(s):
+00:24:51.131   origin         LIVE         grpc=http://192.0.2.1:50054 metrics=http://192.0.2.1:51054/metrics agent=0.1.0 last_heartbeat=1s ago
+00:24:51.133       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:24:51.135   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:24:51.137       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:25:21.127 [REGISTRY] 2 worker(s) known, 2 pooled channel(s):
+00:25:21.127   origin         LIVE         grpc=http://192.0.2.1:50054 metrics=http://192.0.2.1:51054/metrics agent=0.1.0 last_heartbeat=1s ago
+00:25:21.127       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:25:21.127   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:25:21.143       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:25:51.128 [REGISTRY] 2 worker(s) known, 2 pooled channel(s):
+00:25:51.130   origin         LIVE         grpc=http://192.0.2.1:50054 metrics=http://192.0.2.1:51054/metrics agent=0.1.0 last_heartbeat=1s ago
+00:25:51.130       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:25:51.130   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:25:51.142       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:26:21.122 [REGISTRY] 2 worker(s) known, 2 pooled channel(s):
+00:26:21.126   origin         LIVE         grpc=http://192.0.2.1:50054 metrics=http://192.0.2.1:51054/metrics agent=0.1.0 last_heartbeat=1s ago
+00:26:21.131       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:26:21.133   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:26:21.136       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:26:51.123 [REGISTRY] 2 worker(s) known, 2 pooled channel(s):
+00:26:51.123   origin         LIVE         grpc=http://192.0.2.1:50054 metrics=http://192.0.2.1:51054/metrics agent=0.1.0 last_heartbeat=1s ago
+00:26:51.123       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline
+00:26:51.123   laptop-b       LIVE         grpc=http://192.0.2.2:50051 metrics=http://192.0.2.2:51051/metrics agent=0.1.0 last_heartbeat=3s ago
+00:26:51.123       profile values NOT measured (estimated or configured): memory_bandwidth_gbps, power_watts, gpu, network_baseline

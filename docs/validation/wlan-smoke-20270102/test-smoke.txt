@@ -1,0 +1,9 @@
+  PASS  laptop-b registered and stayed LIVE (11 summaries, one every 30 s; at least 2 needed)
+  PASS  heartbeats arrived within the lease of 15 s (ages: 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 s)
+  PASS  laptop-b is another computer than the origin (192.0.2.2 and 192.0.2.1)
+  PASS  laptop-b computed at least one part
+  PASS  the job completed and the master confirmed it
+  PASS  the assembled result equals a local run
+  PASS  no program crashed
+
+SMOKE TEST PASSED

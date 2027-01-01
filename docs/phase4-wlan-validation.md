@@ -3,7 +3,8 @@
 How to validate the system on separate laptops, starting with two. Loopback tests do not
 replace this: they have no radio link, no firewall and only one computer.
 
-**Status: not carried out yet.** Enter results in the [record](#record).
+**Status: the smoke test with two laptops has passed** ([evidence](validation/wlan-smoke-20270102/README.md)). The failure tests
+and benchmarks have not been carried out yet. Enter results in the [record](#record).
 
 ## Layout
 
@@ -81,7 +82,8 @@ keeps the master and `origin`, and follows the steps above.
 | Validation | State |
 |---|---|
 | The Linux worker in a container on laptop A, without a radio link ([details](phase4-docker.md#what-has-been-tested)) | Passed |
-| The Linux worker on a separate Ubuntu laptop, over Wi-Fi | **Not carried out yet** |
+| The Linux worker on a separate Ubuntu laptop, over Wi-Fi: smoke test ([evidence](validation/wlan-smoke-20270102/README.md)) | Passed |
+| The same: failure tests and benchmarks | **Not carried out yet** |
 
 The first does not replace the second: it says nothing about the Ubuntu laptop, its firewall or
 the wireless link.
@@ -265,9 +267,9 @@ On every laptop, as Administrator: `.\Set-Firewall.ps1 -Remove`.
 
 | Item | Value |
 |---|---|
-| Date, router, band (2.4 or 5 GHz) | |
-| Laptops: CPU, threads, RAM, Windows or Ubuntu version | |
-| Commit and checksums (`SHA256SUMS.txt`) | |
-| Smoke test | not run |
+| Date, router, band (2.4 or 5 GHz) | 2 January 2027; mobile hotspot, 5 GHz |
+| Laptops: CPU, threads, RAM, Windows or Ubuntu version | A: Lenovo LOQ, Intel Core i5-13450HX, 16 threads, 16,091 MB, Windows 11 Home, plugged in. B: HP, AMD Ryzen 3 7320U, 8 threads, 6,618 MB, Ubuntu 24.04, **on battery** |
+| Commit and checksums (`SHA256SUMS.txt`) | A: [kit](validation/wlan-smoke-20270102/SHA256SUMS.txt) built before `b129cb60`. B: commit `4b7e55b`, worker `399925bf…`, [full checksum](validation/wlan-smoke-20270102/README.md) |
+| Smoke test | **Passed**, 7 of 7 checks, one job. [Evidence and limitations](validation/wlan-smoke-20270102/README.md) |
 | F1 … F7 | not run |
 | Benchmark, straggler benchmark | not run |

@@ -1,0 +1,12 @@
+# Windows kit, as written by New-Kit.ps1
+# commit 83f47ffdeae5a481a0b5ef128a723ecf2fc561a4 with uncommitted changes
+313e375b7bb82d7652afb031d5cd8c4523250547f9e18202c3086174ef3f928f  controller.exe
+41d2ef01012424095bcc19186782fe8307b8ccfc11a0ce5266bce44920f2661e  worker-agent-phase2.exe
+97df542ad62907172eec6ce217534c2b5a34f1ac6659765a1d3efbc2125a82de  worker-agent.exe
+# Worker of laptop B, built on Ubuntu from commit 4b7e55b
+399925bf2c447af45be6498366f652460c2a9b721e6b618484ccf14d5d6bf5de  worker-agent
+# Files in this folder, with LF line endings. README.md lists the original logs.
+c9aee0b22e148f41c83d7c846fd3c4316a9ba33ad90c3395033977e040b9710b  laptop-b-20270102.txt
+7ec66356d80eab277af1ec461a26e378698b220d5d075ce15813ef22f25697e8  master-20270102-001821.txt
+e7fa2498077b6b9eabcbe4566ed442b83ab7e743d96ea9b7d0bca4deed183580  origin-20270102-002304.txt
+997d8edb73b52798b88c782447f6bb6b2ad131a46f6f0bf49f03b4f080810b22  test-smoke.txt

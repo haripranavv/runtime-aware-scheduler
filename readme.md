@@ -301,6 +301,7 @@ runtime-aware-scheduler/
 │   └── requirements.txt
 │
 ├── docs/
+│   ├── validation/
 │   ├── phase1-wlan-setup.md
 │   ├── phase2-offloading.md
 │   ├── phase3-adaptive-scheduling.md
@@ -396,7 +397,7 @@ Checked items are implemented; unchecked items are planned.
 - [x] Task deferral when no suitable worker is available.
 - [x] Distributed offloading of a partitionable workload (tested on one machine).
 - [x] Adaptive scheduling from execution feedback, with straggler handling (tested on one machine).
-- [ ] Validation across separate machines on a wireless LAN ([procedure and scripts](docs/phase4-wlan-validation.md) ready, not carried out).
+- [ ] Validation across separate machines on a wireless LAN (smoke test on two laptops [passed](docs/validation/wlan-smoke-20270102/README.md); [failure tests and benchmarks](docs/phase4-wlan-validation.md) not carried out yet).
 - [x] Memory-bandwidth unit correction and model retraining (synthetic data).
 - [x] Docker packaging (tested on one machine, see [what has been tested](docs/phase4-docker.md#what-has-been-tested)).
 - [x] Benchmarking against baseline scheduling algorithms (on one machine).

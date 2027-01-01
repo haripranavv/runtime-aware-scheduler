@@ -104,7 +104,7 @@ workers only.
 | Linux build of the worker in `rust:1.97-trixie`: unit tests, Clippy, release build | Passed |
 | That build as a real worker in a `debian:trixie-slim` container, with a native master and origin on the same computer: registration, telemetry, and an offloaded job with an identical result | Passed |
 | Its CPU utilization with 4 of 16 threads busy | 25 to 28 %; 0 to 3 % when idle |
-| A real worker on a separate Linux computer | **Not tested yet** |
+| A real worker on a separate Linux computer, without Docker | Smoke test passed, see [the evidence](validation/wlan-smoke-20270102/README.md) |
 | `compose.yaml` and `prometheus.yml` are valid | Passed |
 | Controller image builds, with ONNX Runtime; with `SCHEDULER_PREDICTOR=onnx` it ranks workers by the model | Passed |
 | The whole stack with Prometheus; all three scrape targets are up | Passed |
