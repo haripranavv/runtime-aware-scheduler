@@ -125,11 +125,47 @@ runner did not yet record the power source; it now does.
 [Full report](../benchmarks/results/loopback-normal-20261229-143643.md),
 [raw data](../benchmarks/results/loopback-normal-20261229-143643.jsonl).
 
+### On one computer (loopback), with a straggler
+
+Measured on 1 January 2027 on mains power, with the same layout and release builds. **Not a
+WLAN result.** `helper-a` was paused for 40 s at a time by `Invoke-Fault.ps1 -EveryPart`, with a
+lease of 60 s. Ten blocks of 20,000 records x 300,000 rounds, 63 jobs including 3 warm-up jobs,
+none failed.
+
+The pauses did not hit all policies equally often. A job counts as disturbed if `helper-a` had
+a part of it and was paused during the job for more than 1 s:
+
+| Policy | Median, all 10 runs | Disturbed runs | Median, disturbed runs | Backups (won) |
+|---|---|---|---|---|
+| Local-only | 39.0 s | – | – | – |
+| Round Robin | 52.7 s | 8 | 54.6 s | – |
+| Least Loaded | 36.6 s | 5 | 56.2 s | – |
+| Cost-based, no adaptation | 58.9 s | 9 | 61.2 s | – |
+| Adaptive, cold | 37.9 s | 9 | 38.0 s | 9 (8) |
+| Adaptive, warmed up | 23.0 s | 5 | 37.0 s | 5 (5) |
+
+- **When disturbed, adaptation helped.** The cost-based split without adaptation took 1.63 times
+  as long as with it (95 % bootstrap interval 1.46 to 1.92; both adaptive policies together,
+  unpaired).
+- **The medians over all runs exaggerate this for warmed-up adaptive.** The report's paired ratio
+  of 2.39 to the cost-based split compares 5 disturbed runs with 9.
+- **Disturbed adaptive jobs were about as slow as local-only.** A backup starts only after twice
+  the expected time. Adaptation limited the damage; it did not keep the gain of offloading.
+- Without adaptation, 13 parts reached their deadline and were sent again.
+
+Why the exposure differs: a pause can outlast its job. The next job then finds `helper-a` without
+fresh telemetry and avoids it, under every policy that offloads. The script also recognizes a new
+part only after the worker was idle, and misses some. Local-only jobs, which use no helper, took
+25 to 50 s, so the speed of the laptop itself also varied considerably.
+
+[Full report](../benchmarks/results/loopback-straggler-20270101-175608.md),
+[raw data](../benchmarks/results/loopback-straggler-20270101-175608.jsonl),
+[times of the pauses](../benchmarks/results/loopback-straggler-20270101-175608-faults.txt).
+
 ### Still to be measured
 
 | Benchmark | State |
 |---|---|
-| Stragglers, on one computer | Started, then stopped because the laptop was on battery. No results |
 | Normal conditions and stragglers over a WLAN | Needs separate laptops |
 
 ## Threats to validity

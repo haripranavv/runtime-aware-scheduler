@@ -18,6 +18,9 @@ radio link once instead of twice, and the master takes a little CPU time from th
 Nothing else in the procedure changes when laptops are added. With four, laptop D can
 instead run the master alone, which is cleaner but leaves only two remote workers.
 
+Laptop B can run Ubuntu instead of Windows. Laptop A stays as it is; for B, follow
+[Ubuntu as the remote worker](#ubuntu-as-the-remote-worker).
+
 Tests that need a **second** remote worker are marked **(R2)**. With two laptops, start a
 second worker on laptop A for them:
 
@@ -69,6 +72,108 @@ If Windows asks whether to allow `controller` or `worker-agent`, allow private n
 only. Cancelling creates a rule that blocks the program.
 
 Every program saves its output, with the time on each line, in the folder `logs`.
+
+## Ubuntu as the remote worker
+
+The kit holds Windows programs only, so the worker is built on the Ubuntu laptop. Laptop A
+keeps the master and `origin`, and follows the steps above.
+
+| Validation | State |
+|---|---|
+| The Linux worker in a container on laptop A, without a radio link ([details](phase4-docker.md#what-has-been-tested)) | Passed |
+| The Linux worker on a separate Ubuntu laptop, over Wi-Fi | **Not carried out yet** |
+
+The first does not replace the second: it says nothing about the Ubuntu laptop, its firewall or
+the wireless link.
+
+### Build
+
+On laptop A, in the repository, pack the committed sources. **Uncommitted changes are not
+included**, and the worker needs the commit that adds Linux telemetry: without it, it registers
+but never gets work.
+
+```powershell
+git bundle create "$env:USERPROFILE\ras.bundle" phase-4-distributed-validation
+```
+
+Copy `ras.bundle` to the home folder of the Ubuntu laptop, for example on a USB stick. There,
+install a C linker and Rust 1.89 or later; 1.97.0 is the version used on Windows. `protoc` comes
+with the build, and neither OpenSSL nor ONNX Runtime is needed.
+
+```bash
+sudo apt update && sudo apt install -y build-essential curl git netcat-openbsd
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.97.0
+. "$HOME/.cargo/env"
+git clone -b phase-4-distributed-validation ~/ras.bundle ~/runtime-aware-scheduler
+cd ~/runtime-aware-scheduler
+git log -1 --oneline        # must be the commit of laptop A
+cargo build --release --locked -p worker-agent
+```
+
+### Firewall
+
+| Laptop | Inbound TCP port | From | Purpose |
+|---|---|---|---|
+| A, Windows | 50060 | The local subnet | Registration, heartbeats, results |
+| B, Ubuntu | 50051 | Laptop A only | Telemetry requests and parts of jobs |
+
+Laptop A uses `Set-Firewall.ps1 -Role Master -MakePrivate`, as above. On Ubuntu, `<A>` and `<B>`
+are the Wi-Fi addresses of the laptops; `ip -4 addr` shows that of B.
+
+```bash
+sudo ufw status
+sudo ufw allow from <A> to any port 50051 proto tcp     # only if the status is "active"
+```
+
+Metrics stay on each laptop's own loopback address and need no rule.
+
+### Worker settings
+
+| Variable | Value | Purpose |
+|---|---|---|
+| `MASTER_ADDR` | `http://<A>:50060` | The master |
+| `WORKER_KIND` | `real` | Only real workers compute parts of jobs |
+| `WORKER_ID` | `laptop-b` | Without it, the worker calls itself `real-win-01` |
+| `WORKER_PORT` | `50051` | Where the master reaches this worker |
+| `WORKER_BIND_ADDR`, `WORKER_ADVERTISE_HOST` | `<B>` | Accept connections on, and announce, the Wi-Fi address only |
+| `WORKER_METRICS_BIND_ADDR` | `127.0.0.1:51051` | Metrics for this laptop only |
+
+### Sequence
+
+1. Plug in both laptops, set them to not sleep, and disconnect VPNs.
+2. On A, stop a master in Docker; it uses the same ports. The data is kept:
+   `docker compose --profile monitoring down`
+3. On A, set the firewall, start the master with `.\Start-Master.ps1`, and run
+   `.\Test-Preflight.ps1 -Role Master`. Continue only if it says `Ready.`
+4. On B, check that the master can be reached. This replaces the preflight script, which is for
+   Windows; a successful `ping` is not enough.
+
+   ```bash
+   nc -vz <A> 50060
+   ```
+
+5. On B, start the worker:
+
+   ```bash
+   cd ~/runtime-aware-scheduler && mkdir -p logs
+   MASTER_ADDR=http://<A>:50060 WORKER_KIND=real WORKER_ID=laptop-b WORKER_PORT=50051 \
+   WORKER_BIND_ADDR=<B> WORKER_ADVERTISE_HOST=<B> WORKER_METRICS_BIND_ADDR=127.0.0.1:51051 \
+   ./target/release/worker-agent 2>&1 | tee "logs/laptop-b-$(date +%Y%m%d-%H%M%S).txt"
+   ```
+
+   It must print `registered with`, `CPU cores: … (measured)` and `Memory: … (measured)`, and no
+   `WARNING`.
+6. On A, check the other direction: `Test-NetConnection <B> -Port 50051` must report
+   `TcpTestSucceeded : True`, and the master must list `laptop-b` as `LIVE`.
+7. Run the [smoke test](#1-smoke-test) on A, skipping its first command: that worker is already
+   running on B. `Test-Smoke.ps1` and its criteria are the same.
+
+`Invoke-Fault.ps1` and the `netsh` commands of F3 are for Windows, and the Phase 2 worker for F5
+is a Windows program. The failure tests and the straggler benchmark therefore need Linux
+counterparts on B, which do not exist yet.
+
+Afterwards, if you added the rule on B:
+`sudo ufw delete allow from <A> to any port 50051 proto tcp`
 
 ## 1. Smoke test
 
@@ -161,7 +266,7 @@ On every laptop, as Administrator: `.\Set-Firewall.ps1 -Remove`.
 | Item | Value |
 |---|---|
 | Date, router, band (2.4 or 5 GHz) | |
-| Laptops: CPU, threads, RAM, Windows version | |
+| Laptops: CPU, threads, RAM, Windows or Ubuntu version | |
 | Commit and checksums (`SHA256SUMS.txt`) | |
 | Smoke test | not run |
 | F1 … F7 | not run |

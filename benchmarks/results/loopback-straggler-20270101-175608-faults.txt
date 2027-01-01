@@ -1,0 +1,81 @@
+17:56:06.156 waiting for parts; stop with Ctrl+C
+17:56:16.883 paused 6052 for 40 s
+17:56:56.894 resumed
+17:57:15.718 paused 6052 for 40 s
+17:57:55.734 resumed
+17:58:18.138 paused 6052 for 40 s
+17:58:58.144 resumed
+17:59:35.221 paused 6052 for 40 s
+18:00:15.237 resumed
+18:00:17.285 paused 6052 for 40 s
+18:00:57.296 resumed
+18:01:49.097 paused 6052 for 40 s
+18:02:29.108 resumed
+18:02:46.827 paused 6052 for 40 s
+18:03:26.831 resumed
+18:04:01.888 paused 6052 for 40 s
+18:04:41.897 resumed
+18:04:53.613 paused 6052 for 40 s
+18:05:33.621 resumed
+18:05:51.920 paused 6052 for 40 s
+18:06:31.931 resumed
+18:07:04.994 paused 6052 for 40 s
+18:07:45.009 resumed
+18:08:21.170 paused 6052 for 40 s
+18:09:01.189 resumed
+18:09:15.978 paused 6052 for 40 s
+18:09:56.001 resumed
+18:10:14.296 paused 6052 for 40 s
+18:10:54.300 resumed
+18:12:03.875 paused 6052 for 40 s
+18:12:43.894 resumed
+18:12:58.608 paused 6052 for 40 s
+18:13:38.617 resumed
+18:14:01.970 paused 6052 for 40 s
+18:14:41.982 resumed
+18:15:03.772 paused 6052 for 40 s
+18:15:43.790 resumed
+18:15:56.462 paused 6052 for 40 s
+18:16:36.471 resumed
+18:17:16.580 paused 6052 for 40 s
+18:17:56.595 resumed
+18:18:31.492 paused 6052 for 40 s
+18:19:11.503 resumed
+18:19:33.786 paused 6052 for 40 s
+18:20:13.808 resumed
+18:20:51.248 paused 6052 for 40 s
+18:21:31.261 resumed
+18:21:49.532 paused 6052 for 40 s
+18:22:29.541 resumed
+18:23:11.134 paused 6052 for 40 s
+18:23:51.140 resumed
+18:24:04.853 paused 6052 for 40 s
+18:24:44.861 resumed
+18:25:15.238 paused 6052 for 40 s
+18:25:55.250 resumed
+18:26:09.397 paused 6052 for 40 s
+18:26:49.401 resumed
+18:27:02.547 paused 6052 for 40 s
+18:27:42.553 resumed
+18:27:57.241 paused 6052 for 40 s
+18:28:37.253 resumed
+18:28:57.972 paused 6052 for 40 s
+18:29:37.985 resumed
+18:30:23.996 paused 6052 for 40 s
+18:31:04.006 resumed
+18:31:35.842 paused 6052 for 40 s
+18:32:15.861 resumed
+18:32:19.424 paused 6052 for 40 s
+18:32:59.445 resumed
+18:33:42.129 paused 6052 for 40 s
+18:34:22.144 resumed
+18:34:36.846 paused 6052 for 40 s
+18:35:16.854 resumed
+18:35:31.529 paused 6052 for 40 s
+18:36:11.540 resumed
+18:36:29.702 paused 6052 for 40 s
+18:37:09.711 resumed
+18:37:28.502 paused 6052 for 40 s
+18:38:08.578 resumed
+18:39:18.982 paused 6052 for 40 s
+18:39:59.006 resumed

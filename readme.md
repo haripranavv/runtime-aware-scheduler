@@ -181,7 +181,7 @@ Multiple worker configurations can be launched using environment variables.
 
 ### 6. Real Windows Workers
 
-With `WORKER_KIND=real`, a worker runs actual CPU computation, measures its duration, and reports CPU and memory utilization read from Windows. Power, memory bandwidth, and network figures are still estimates.
+With `WORKER_KIND=real`, a worker runs actual CPU computation, measures its duration, and reports CPU and memory utilization read from the operating system: through the Windows API, or from `/proc/stat` and `/proc/meminfo` on Linux. Power, memory bandwidth, and network figures are still estimates.
 
 ### 7. Model-Based Prediction
 
@@ -398,7 +398,7 @@ Checked items are implemented; unchecked items are planned.
 - [x] Adaptive scheduling from execution feedback, with straggler handling (tested on one machine).
 - [ ] Validation across separate machines on a wireless LAN ([procedure and scripts](docs/phase4-wlan-validation.md) ready, not carried out).
 - [x] Memory-bandwidth unit correction and model retraining (synthetic data).
-- [ ] Docker packaging (written; the controller image is not built yet, see [what has been tested](docs/phase4-docker.md#what-has-been-tested)).
+- [x] Docker packaging (tested on one machine, see [what has been tested](docs/phase4-docker.md#what-has-been-tested)).
 - [x] Benchmarking against baseline scheduling algorithms (on one machine).
 - [ ] Performance evaluation on separate machines.
 

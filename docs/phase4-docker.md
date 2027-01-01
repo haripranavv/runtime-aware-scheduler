@@ -10,7 +10,7 @@ computer. Requires Docker with Compose; nothing else has to be installed.
 | PostgreSQL, Prometheus | Yes | |
 | Master | Yes, for use on one computer | For WLAN tests start it natively, see [below](#real-workers-and-the-wireless-lan) |
 | Simulated workers | Yes | They compute nothing and need no hardware |
-| **Real workers** | **No** | They read CPU and memory through Windows. In a Linux container these readings fail, and the worker reports itself unavailable rather than inventing values. Start them natively |
+| **Real workers** | **Not recommended** | They work in a Linux container, but describe the wrong computer, see [below](#real-workers-in-a-container). Start them natively |
 
 ## Use
 
@@ -84,15 +84,31 @@ $env:WORKER_ADVERTISE_HOST = "<this computer's IPv4 address>"
 .\target\release\worker-agent.exe
 ```
 
+### Real workers in a container
+
+A real worker reads its CPU and memory use from Windows, or on Linux from `/proc/stat` and
+`/proc/meminfo`. If a reading fails, it reports itself unavailable rather than inventing values.
+
+In a container, `/proc` describes the whole Linux system, which with Docker Desktop is its
+virtual machine. The worker then reports the memory of that machine instead of the laptop's, does
+not see the load of Windows programs, and ignores a memory limit of the container. That is enough
+to test the Linux build, but not for measurements. The Compose file therefore starts simulated
+workers only.
+
 ## What has been tested
 
 | Check | Result |
 |---|---|
 | Worker image builds; container starts, is healthy and registers | Passed |
 | PostgreSQL of the Compose project, with the migrations and database tests | Passed |
-| A real worker in a container reports itself unavailable | Confirmed |
+| Linux build of the worker in `rust:1.97-trixie`: unit tests, Clippy, release build | Passed |
+| That build as a real worker in a `debian:trixie-slim` container, with a native master and origin on the same computer: registration, telemetry, and an offloaded job with an identical result | Passed |
+| Its CPU utilization with 4 of 16 threads busy | 25 to 28 %; 0 to 3 % when idle |
+| A real worker on a separate Linux computer | **Not tested yet** |
 | `compose.yaml` and `prometheus.yml` are valid | Passed |
-| Controller image; the whole stack together; native worker with the master in Docker | **Not tested yet.** The network used blocks `cdn.pyke.io`, from which the build gets ONNX Runtime |
+| Controller image builds, with ONNX Runtime; with `SCHEDULER_PREDICTOR=onnx` it ranks workers by the model | Passed |
+| The whole stack with Prometheus; all three scrape targets are up | Passed |
+| Two native real workers on the same computer with the master in Docker: registration, heartbeats, telemetry, tasks, and an offloaded job with an identical result | Passed. As expected, the master saw them as `172.19.0.1` |
 
 ## Troubleshooting
 
